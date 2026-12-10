@@ -1354,6 +1354,25 @@ button:disabled {
   color: var(--acid);
 }
 
+/* "GitHub" link in the top bar, styled like a small button */
+.link-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.link-pill:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
 /* "?" help button and quick-guide dialog */
 .btn-help {
   width: 26px;

@@ -24,6 +24,7 @@ export const HELP_TEXT = {
   "#btn-cancel-transfer": "Stop the transfer that is running. Slots already written stay written.",
   "#btn-dismiss-banner": "Hide this message.",
   "#btn-help": "Quick guide and keyboard shortcuts (?).",
+  "#link-github": "Source code, documentation and bug reports on GitHub (opens a new tab).",
 
   // ---- Sequencer: slot selection & pattern header -----------------------------
   ".qs-btn[data-g]": "Group (1-4) of the slot being edited.",
@@ -163,6 +164,7 @@ export const QUICK_GUIDE = [
   ["VAULT", "Every pull, push and import is backed up automatically. Pick an old backup to compare, listen and restore."],
   ["Device pill (top left)", "Connect to the TD-3 over USB or use the simulator; machine settings and MIDI monitor."],
   ["Safety", "Nothing is written to the TD-3 unless you press a PUSH / WRITE button (or turn AUTO-WRITE on). A backup is saved before every push."],
+  ["Source code", "https://github.com/dmtvision/smiley-303 (documentation, updates, bug reports)."],
 ];
 
 export const SHORTCUTS = [
