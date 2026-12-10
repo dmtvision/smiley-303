@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Python test suite
+        run: pytest -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax (desktop & web)
+        run: |
+          for f in frontend/js/*.js web/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run Web module unit tests
+        run: node tests/test_web_modules.mjs
+
+      - name: Privacy & Leak Audit
+        run: |
+          if grep -rnE "C:\\\\Users|/Users/|/home/|@gmail\.com|@outlook\.com|BEGIN PRIVATE KEY" acid303/ frontend/ web/ tests/ README.md SECURITY.md; then
+            echo "ERROR: Personal path, email, or private key detected!"
+            exit 1
+          fi
+          echo "Privacy audit clean."

@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self';" />
+  <title>SMILEY-303 — Behringer TD-3 &amp; TD-3-MO Studio</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Persistent 52px Minimalist Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" id="brand-logo" title="SMILEY-303 · Behringer TD-3 & TD-3-MO Controller">
+          <svg class="smiley-svg" viewBox="0 0 36 36" width="28" height="28" aria-hidden="true">
+            <circle cx="18" cy="18" r="16.5" fill="#FFE600" stroke="#0C0C0D" stroke-width="2" />
+            <ellipse cx="12.5" cy="13.5" rx="2.1" ry="3.2" fill="#0C0C0D" />
+            <ellipse cx="23.5" cy="13.5" rx="2.1" ry="3.2" fill="#0C0C0D" />
+            <path d="M 9.5 20.5 Q 18 29.5 26.5 20.5" fill="none" stroke="#0C0C0D" stroke-width="2.6" stroke-linecap="round" />
+            <path d="M 8.2 19.6 L 10.6 21.4 M 27.8 19.6 L 25.4 21.4" stroke="#0C0C0D" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <span class="brand-name">SMILEY<span class="brand-accent">-303</span></span>
+        </div>
+
+        <button class="device-pill" id="btn-hardware-drawer" title="Hardware Connection, SysEx Settings & MIDI Monitor">
+          <span class="status-dot" id="hw-status-dot"></span>
+          <span id="hw-status-text">TD-3-MO · SIM</span>
+          <span class="pill-caret">⚙</span>
+        </button>
+
+        <button class="device-pill" id="btn-clock-pill" title="TD-3 clock source. Click to switch between INT (the TD-3 keeps its own tempo, can be played unplugged) and USB (follows the computer). This setting is written to the TD-3.">
+          <span id="hw-clock-text">CLK: INT</span>
+        </button>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-view="sequencer" role="tab">SEQUENCER</button>
+        <button class="nav-tab" data-view="bank" role="tab">BANK 64</button>
+        <button class="nav-tab" data-view="vault" role="tab">VAULT <span class="tab-badge" id="vault-count-badge">0</span></button>
+      </nav>
+
+      <div class="topbar-right">
+        <button class="btn-mini btn-help" id="btn-help" aria-label="Help">?</button>
+
+        <button class="btn-play" id="btn-play-stop" title="Play / Stop (Space)">
+          <span id="play-icon">▶</span>
+          <span id="play-label">PLAY</span>
+        </button>
+
+        <div class="bpm-box" title="Tempo (40–240 BPM)">
+          <input type="number" id="input-bpm" min="40" max="240" step="1" value="128" />
+          <span class="bpm-unit">BPM</span>
+          <button class="btn-mini" id="btn-tap-tempo" title="Tap Tempo">TAP</button>
+        </div>
+
+        <div class="segmented" id="output-mode-seg" title="Playback Output Routing">
+          <button class="seg-btn" data-mode="synth">SYNTH</button>
+          <button class="seg-btn" data-mode="midi">MIDI</button>
+          <button class="seg-btn active" data-mode="both">BOTH</button>
+        </div>
+
+        <div class="drum-box" title="Built-in 909 WebAudio Drum Accompaniment">
+          <span class="drum-label">909</span>
+          <select id="select-drums">
+            <option value="off">OFF</option>
+            <option value="kick" selected>KICK</option>
+            <option value="house">HOUSE</option>
+            <option value="techno">TECHNO</option>
+            <option value="electro">ELECTRO</option>
+            <option value="break">BREAK</option>
+          </select>
+          <input type="range" id="drum-vol" min="0" max="100" value="55" title="909 Accompaniment Volume" />
+        </div>
+
+        <button class="btn-backup-quick" id="btn-quick-backup" title="Instant Snapshot to Vault">
+          <span>BACKUP</span>
+          <span class="diff-pill" id="top-diff-pill" style="display:none">0</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Error / Transfer Progress Banner -->
+    <div id="global-banner" class="global-banner hidden">
+      <div class="banner-inner">
+        <span id="banner-text"></span>
+        <div class="banner-progress-wrap hidden" id="banner-progress-wrap">
+          <div class="banner-progress-bar" id="banner-progress-bar"></div>
+        </div>
+        <button class="btn-mini danger hidden" id="btn-cancel-transfer">CANCEL</button>
+        <button class="btn-mini hidden" id="btn-dismiss-banner">✕</button>
+      </div>
+    </div>
+
+    <!-- Main Workspace -->
+    <main class="main-stage">
+      <section id="view-sequencer" class="view active"></section>
+      <section id="view-bank" class="view"></section>
+      <section id="view-vault" class="view"></section>
+    </main>
+
+    <!-- Hardware Connection, SysEx Config & MIDI Monitor Slide-Over Drawer -->
+    <aside id="hardware-drawer" class="drawer hidden" aria-hidden="true">
+      <div class="drawer-backdrop" id="hardware-drawer-backdrop"></div>
+      <div class="drawer-panel" id="hardware-drawer-content"></div>
+    </aside>
+
+    <!-- Confirmation / Input Modal -->
+    <div id="modal-root" class="modal-root hidden"></div>
+
+    <!-- Toast Notifications -->
+    <div id="toast-stack" class="toast-stack"></div>
+  </div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

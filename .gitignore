@@ -1,0 +1,39 @@
+# Local user data, backups & databases (never commit!)
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.303bak
+*.seq
+*.syx
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# Local tool settings
+.claude/
+node_modules/

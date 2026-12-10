@@ -1,0 +1,152 @@
+# SMILEY-303 — Behringer TD-3 & TD-3-MO Studio Controller
+
+An editor, librarian and backup tool for the **Behringer TD-3** and **TD-3-MO** acid bass synthesizers:
+
+- **SEQUENCER** — edit a pattern in a piano roll and a 16-step grid, generate acid lines in 12 styles, reshape them (shift, transpose, reverse, mutate...), and listen through a built-in software 303 or the TD-3 itself.
+- **BANK 64** — see all 64 pattern slots at once, rearrange them, and read/write them from/to the TD-3 over USB.
+- **VAULT** — every read, write and import is backed up automatically; compare any backup with your current patterns and restore all or part of it.
+
+It also works **without a TD-3** (built-in simulator), so you can try everything first.
+
+> Not affiliated with or endorsed by Behringer / Music Tribe. "TD-3", "TD-3-MO" and "SynthTribe" are their trademarks, used here only to name the hardware this tool talks to.
+
+Available in **two 100% file-compatible editions**:
+1. **Desktop Edition (`acid303/` + `frontend/`)**: Python FastAPI + native 1 ms-precision USB MIDI/SysEx engine (`mido` / `python-rtmidi`) + local SQLite Backup Vault.
+2. **Standalone Static Web Edition (`web/`)**: Zero-backend, privacy-hardened static HTML/CSS/ES-Module app using **WebMIDI SysEx**, **WebAudio TB-303/TR-909**, and **IndexedDB Vault** — upload `web/` directly to GitHub Pages, Cloudflare Pages, Netlify, or any static HTTPS host.
+
+---
+
+## Quick Start
+
+### Option A — Static Web Edition (`web/`)
+No installation required:
+- Host the `web/` directory on **GitHub Pages**, **Cloudflare Pages**, **Netlify**, or any HTTPS static server (see [`web/README.txt`](web/README.txt)).
+- Open in **Chrome, Edge, or Opera** over HTTPS (or `http://localhost`) for direct USB **WebMIDI SysEx** control of your TD-3 / TD-3-MO, or use the built-in **Web Simulator** in any modern browser.
+- Every backup and snapshot remains 100% private inside your browser (`IndexedDB`) with strict CSP `connect-src 'none'`.
+
+### Option B — Windows Desktop Edition
+1. Install Python 3.10+ and dependencies:
+   ```powershell
+   pip install -r requirements.txt
+   ```
+2. Connect your **Behringer TD-3** or **TD-3-MO** via **USB** *(close Behringer SynthTribe or any DAW holding the TD-3 USB MIDI port on Windows)*.
+3. Double-click **`SMILEY-303.bat`** (it checks Python, installs missing packages, starts the server and opens the app window).
+   Or run it yourself and open `http://127.0.0.1:3030`:
+   ```powershell
+   python -m acid303.server
+   ```
+4. If a TD-3 is plugged in, the app connects to it automatically. Otherwise click the **device pill** (top-left) → **Real Hardware (USB MIDI)** → **CONNECT / APPLY**.
+
+Server options (`python -m acid303.server --help`):
+
+| Option | Meaning |
+|---|---|
+| `--simulate` | Do not connect to a TD-3 at start-up (use the simulator). Also works with `SMILEY-303.bat --simulate`. |
+| `--port 3030` | HTTP port (or the `SMILEY303_PORT` environment variable). |
+| `--vault PATH` | Backup database to use (default `data/vault.db`, or `SMILEY303_VAULT`). |
+| `--host 127.0.0.1` | Interface to listen on. Keep the default: the app has no login and is meant for this computer only. |
+
+### Finding your way around
+
+- Press **`?`** (or the **?** button in the top bar) for a one-page guide and the keyboard shortcuts.
+- **Hover any button, slider or menu** to see what it does.
+- **Nothing is written to the TD-3** unless you press a **PUSH / WRITE** button, click the **CLK** pill, or turn **AUTO-WRITE** on. A backup is saved in the Vault before every push.
+
+---
+
+## Key Features
+
+### 1. Visual Bank 64 Explorer (`BANK 64`)
+- Complete 64-slot hardware map organized into **Groups 1–4 × Section A / B × Patterns 1–8** (`1A1`–`4B8`).
+- Every pattern cell renders an SVG sparkline showing **pitch contour**, **yellow Accents (`#FFE600`)**, **cyan Slide arcs (`#00E5FF`)**, step length (`16` / `12T`), and a **diff dot** when modified since your latest backup.
+- **Drag & Drop**: Drag any slot onto another slot to **Copy** (hold `Shift` while dropping to **Swap**). Drop `.seq`, `.syx`, or `.mid` files straight onto the grid to batch-import.
+- **Safe Hardware Sync**: Pull all 64 patterns + config (`↓ PULL ALL 64`) or Push selected / group / all 64 slots (`↑ PUSH`). Every Push automatically creates a safety snapshot in the Vault before writing flash memory.
+
+### 2. Tactile Step Sequencer & Live Playback (`SEQUENCER`)
+- Interactive **Piano Roll** (click-and-drag to paint notes, right-click for Rest) + **16-Step Matrix** (Note `C1–C4`, 3-state `NOTE / TIE / REST`, `ACC`, `SLD`, and step `🔒 LOCK`).
+- **Variable Length (1–16 steps)** + **Triplet Mode**.
+- **Output Modes**:
+  - `SYNTH`: Built-in WebAudio TB-303 Acid Synth (Saw/Square, Sub Osc, cascaded resonant diode-ladder filter, 303 Accent Capacitor leaky integrator, 60 ms RC Slide glide, Overdrive).
+  - `MIDI`: Live hardware playback over USB MIDI with strict Slide overlap (Note-On ~10 ms before Note-Off), seamless Tie sustain, dynamic Accent velocity computed from hardware threshold (`0x11`), and stuck-note protection.
+  - `BOTH`: Audition software + hardware simultaneously.
+  - `HW 4B8` (**Hardware Scratch-Slot Audition**): Auto-backs up, writes the active pattern to scratch slot `4B8`, and drives the TD-3's internal analog sequencer via MIDI Clock for 100% authentic internal hardware timing.
+- **Built-in 909 Drum Accompaniment** (`OFF | KICK | HOUSE | TECHNO | ELECTRO | BREAK`) right in the transport bar.
+- **Pattern Transforms & Performance**: Shift Left/Right, Independent Lane Rotation (Pitch / Gate / Accent / Slide), Polyrhythm Unroll (`5/4`), Reverse, Invert, Transpose, Quantize, Mutate 25%, Lane Randomize, A/B Compare, Undo/Redo, 4 Quick Scratchpad Stash slots (`S1–S4`), and **Live Pattern Chain** queue.
+- **TD-3-MO Filter Control (CC 74) & Analog Patch Recall Drawer**: Rate-limited CC 74 cutoff fader, tempo-synced LFO (`Sine / Tri / Saw / Square / Random`, `0.25–8 bars`), and per-pattern rotary SVG **Analog Patch Sheet** (synced live to the WebAudio 303 synth).
+
+### 3. Researched Acid Sequence Generator (`ACID GEN`)
+- **12 Authentic Genre Presets**: Acid House (87 Chicago), Acid Techno (90s London), Deep / Hypnotic Techno (polymetric odd lengths 7–15), Psytrance Rolling (`K-b-b-b` kick pocket), Goa / Forest Acid, Detroit Electro, Hard Techno / Schranz, Minimal / Microhouse, Acid Trance, Rave / Breakbeat Acid, Dub Techno, and EBM / Industrial.
+- **14 Curated Scales** + constrained 3–5 note motif pooling + root anchoring + 303 Accent Capacitor pairing + Octave Whip & Liquid Dive slide micro-motifs + Euclidean rhythm seeding + Locked-Step preservation.
+- **`⚡ FILL 8× ARC`**: Generates 8 cohesive live-set variations (`Intro → Core → Accent Lift → Liquid Slides → Octave Peak → Rotated Twist → Tension Break → Climax Fill`) from a single musical seed across an entire section (`A1–A8` or `B1–B8`).
+
+### 4. Full Machine Backup & Snapshot Vault (`VAULT`)
+- Automatically archives every Hardware Dump, Pre-Push, Pre-Restore, and Manual Snapshot.
+- **Portable `.303bak` Files**: Interchange full-machine backups (64 patterns + hardware SysEx config + analog patch recall notes) seamlessly between the Desktop Edition and the Static Web Edition.
+- **64-Slot Visual Diff & Direct Audition**: Inspect any historical backup, see exactly which slots changed vs current memory, **audition patterns directly from an old backup** without overwriting your bank, and selectively restore **Picked Slots**, **a Single Group**, or perform a **Full Machine Rollback + Hardware Push**.
+
+---
+
+## Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `Space` | Play / Stop |
+| `G` | Generate Acid Pattern (honors locked steps) |
+| `A` | Toggle A/B Compare (Original vs Working Edit) |
+| `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
+| `[` / `]` | Shift pattern Left / Right |
+| `↑` / `↓` | Transpose ±1 semitone (`Shift + ↑/↓` = ±1 octave) |
+| `1` – `8` | Select Pattern 1–8 in current Group & Section |
+| `?` | Quick guide & shortcuts |
+| `Esc` | Close a dialog |
+
+---
+
+## Behringer TD-3 / TD-3-MO SysEx Reference
+
+All SysEx transfers run over **USB MIDI** using header `F0 00 20 32 00 01 0A ... F7`:
+- `0x06` / `0x07`: Product Name Query / Response
+- `0x08 00` / `0x09`: Firmware Version Query / Response
+- `0x75` / `0x76`: Hardware Configuration Dump Request / Response
+- `0x0E`, `0x0F`, `0x11`, `0x12`, `0x14`, `0x19`, `0x1A`, `0x1B`, `0x1C`: Individual Config Setters
+- `0x77` / `0x78`: Pattern Request / 123-byte Pattern Dump & Write
+- **TD-3-MO Filter Cutoff**: Standard MIDI **CC 74** (`0–127`, additive with the physical Cutoff knob)
+
+---
+
+## Known Limits
+
+- **Tie + Slide on the same step** cannot be stored distinctly in the TD-3 pattern format: after a write and read-back (or a `.syx` / `.seq` round trip) such a step comes back as **Note + Slide**.
+- **Pattern names, genres and analog patch notes** live only in the app and in `.303bak` backups; the TD-3 itself does not store them (`.syx` / `.seq` files do not carry them either).
+- The **software 303 and 909** are approximations for auditioning ideas, not emulations of the hardware sound.
+- **USB MIDI access is exclusive on Windows**: close SynthTribe, your DAW or any browser tab using the TD-3 before connecting.
+- The **web edition** needs a browser with WebMIDI + SysEx (Chrome, Edge, Opera) for hardware access; other browsers can only use the simulator.
+- The desktop launcher (`SMILEY-303.bat`) is Windows-only. On macOS / Linux, run `python -m acid303.server` and open `http://127.0.0.1:3030`; this is untested.
+- Always keep a backup (`.303bak`) before large pushes to the hardware.
+
+## Project Layout
+
+| Path | What it is |
+|---|---|
+| `acid303/` | Desktop server (Python): FastAPI app (`server.py`), USB MIDI engine + simulator (`midi_engine.py`), SysEx / `.seq` / `.syx` / `.mid` codecs (`sysex.py`), pattern generator (`generator.py`), SQLite backup vault (`vault.py`), data model (`models.py`). |
+| `frontend/` | Desktop user interface (HTML/CSS/JS served by the server). |
+| `web/` | Standalone web edition: same interface, plus JavaScript ports of the MIDI engine, codecs, generator and vault (`local_backend.js`, `webmidi_engine.js`, `sysex_codec.js`, `acid_gen.js`, `web_vault.js`). |
+| `frontend/js/help_text.js` | Tooltip text for every control, quick guide and shortcuts (shared by both editions). |
+| `scripts/sync_web.py` | Copies the UI files shared by both editions from `frontend/` to `web/`. |
+| `tests/` | Python tests (`pytest`) and web-module tests (`node tests/test_web_modules.mjs`). |
+| `SMILEY-303.bat` | Windows launcher for the desktop edition. |
+
+## Privacy, Security & Testing
+
+See [`SECURITY.md`](SECURITY.md) for full details on CSP, XSS escaping, prototype-pollution protection, and zero-telemetry guarantees.
+
+Run all automated tests:
+
+```bash
+pytest -v
+node tests/test_web_modules.mjs
+```
+
+## License
+
+MIT License — see [`LICENSE`](LICENSE).

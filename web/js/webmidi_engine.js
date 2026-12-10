@@ -1,0 +1,636 @@
+/**
+ * Browser WebMIDI + SysEx + Lookahead Sequencer Engine for Behringer TD-3 & TD-3-MO.
+ * - Uses navigator.requestMIDIAccess({ sysex: true }) in Chrome / Edge / Opera over HTTPS or localhost.
+ * - Gracefully falls back to Virtual TD-3-MO Simulator when WebMIDI is unavailable or no TD-3 is attached.
+ * - Lookahead scheduler with Slide overlap (Note-On before Note-Off), Tie sustain,
+ *   dynamic Accent velocity from hardware threshold (0x11), MIDI Clock 24PPQ, and CC 74 + synced LFO.
+ */
+
+import { generatePattern, generateVariationArc } from "./acid_gen.js";
+import {
+  CMD_CONFIG_RESP,
+  CMD_FIRMWARE_RESP,
+  CMD_PRODUCT_NAME_RESP,
+  CMD_PUT_PATTERN,
+  TD3_DEFAULT_MODEL_ID,
+  allSlotIds,
+  buildConfigSetMessages,
+  buildGetConfig,
+  buildGetFirmware,
+  buildGetPattern,
+  buildGetProductName,
+  buildPutPattern,
+  defaultConfig,
+  emptyPattern,
+  gpFromSlotId,
+  parseConfigSysEx,
+  parseFirmwareSysEx,
+  parsePatternSysEx,
+  parseProductNameSysEx,
+  sanitizePattern,
+} from "./sysex_codec.js";
+import { sanitizeBank } from "./web_vault.js";
+
+export function buildStarterBank() {
+  const patterns = {};
+  for (const sid of allSlotIds()) {
+    const [g, p] = gpFromSlotId(sid);
+    patterns[sid] = emptyPattern(g, p);
+  }
+  for (const p of generateVariationArc({ genre: "acid_house", root_note: "A", group: 0, section: "A", seed: 30301 })) {
+    patterns[p.slot_id] = p;
+  }
+  for (const p of generateVariationArc({ genre: "acid_techno", root_note: "F", group: 0, section: "B", seed: 30302 })) {
+    patterns[p.slot_id] = p;
+  }
+  const showcase = [
+    ["deep_techno", "D", 401],
+    ["psytrance_rolling", "F", 402],
+    ["psytrance_goa", "E", 403],
+    ["electro", "C", 404],
+    ["hard_techno", "F#", 405],
+    ["minimal", "G", 406],
+    ["acid_trance", "A", 407],
+    ["ebm_industrial", "D", 408],
+  ];
+  showcase.forEach(([genre, root_note, seed], idx) => {
+    const p = generatePattern({ genre, root_note, seed, group: 1, pattern_idx: idx });
+    patterns[p.slot_id] = p;
+  });
+  [
+    ["rave_breakbeat", "E", 501],
+    ["dub_techno", "C", 502],
+    ["acid_house", "C", 503],
+    ["psytrance_rolling", "G", 504],
+  ].forEach(([genre, root_note, seed], idx) => {
+    const p = generatePattern({ genre, root_note, seed, group: 1, pattern_idx: 8 + idx });
+    patterns[p.slot_id] = p;
+  });
+
+  return sanitizeBank({
+    device_model: "TD-3-MO",
+    firmware: "1.3.7-WEB",
+    config: defaultConfig(),
+    patterns,
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export class WebMidiEngine {
+  constructor(onEvent) {
+    this.onEvent = onEvent || (() => {});
+    this.midiAccess = null;
+    this.inPort = null;
+    this.outPort = null;
+
+    this.simulated = true;
+    this.connected = true;
+    this.inPortName = "Virtual TD-3-MO (WEB SIM)";
+    this.outPortName = "Virtual TD-3-MO (WEB SIM)";
+    this.deviceModel = "TD-3-MO";
+    this.firmware = "1.3.7-WEB";
+    this.modelId = TD3_DEFAULT_MODEL_ID;
+    this.lastError = "";
+    this.sysexPacingMs = 65;
+    this.liveMidiOffset = 12;
+
+    this.simBank = buildStarterBank();
+    this.config = defaultConfig();
+    this.monitor = [];
+    this._rxWaiters = [];
+
+    // Live Sequencer & Clock state
+    this.playing = false;
+    this.bpm = 128;
+    this.swing = 0.5;
+    this.outputMode = "both";
+    this.sendMidiClock = false;
+    this.livePattern = this.simBank.patterns["1A1"];
+    this.patternChain = [];
+    this.chainIndex = 0;
+    this.currentStep = -1;
+    this._soundingNote = null;
+    this._timer = null;
+    this._nextStepTime = 0;
+    this._stepCounter = 0;
+
+    // TD-3-MO CC 74 & LFO
+    this.cc74 = { value: 64, lfo_enabled: false, lfo_shape: "sine", lfo_rate_bars: 2, lfo_depth: 38, lfo_center: 64 };
+    this._cc74LastSent = -1;
+    this._cc74LastTime = 0;
+    this._lfoPhase = 0;
+    this._lfoSh = 0;
+    this._lfoTimer = setInterval(() => this._tickLfo(), 25);
+
+    this.transferActive = false;
+    this._cancelTransfer = false;
+  }
+
+  _log(dir, kind, summary, hex = "") {
+    const entry = { ts: Date.now() / 1000, dir, kind, summary, hex: hex.slice(0, 120) };
+    this.monitor.push(entry);
+    if (this.monitor.length > 250) this.monitor.shift();
+    this.onEvent({ type: "midi_log", entry });
+  }
+
+  async scanPorts() {
+    if (!navigator.requestMIDIAccess) {
+      return {
+        inputs: [],
+        outputs: [],
+        detected_td3: null,
+        error: "WebMIDI is not supported in this browser. Use Chrome, Edge, or Opera over HTTPS for USB TD-3 control.",
+      };
+    }
+    try {
+      if (!this.midiAccess) {
+        this.midiAccess = await navigator.requestMIDIAccess({ sysex: true });
+      }
+      const inputs = Array.from(this.midiAccess.inputs.values()).map((p) => p.name);
+      const outputs = Array.from(this.midiAccess.outputs.values()).map((p) => p.name);
+      const td3In = inputs.find((n) => /td-?3/i.test(n)) || null;
+      const td3Out = outputs.find((n) => /td-?3/i.test(n)) || null;
+      return {
+        inputs,
+        outputs,
+        detected_td3: td3In || td3Out ? { input: td3In, output: td3Out } : null,
+        error: "",
+      };
+    } catch (err) {
+      return {
+        inputs: [],
+        outputs: [],
+        detected_td3: null,
+        error: `WebMIDI SysEx permission denied or unavailable (${err.message}).`,
+      };
+    }
+  }
+
+  getStatus() {
+    return {
+      connected: this.connected,
+      simulated: this.simulated,
+      in_port: this.inPortName,
+      out_port: this.outPortName,
+      device_model: this.deviceModel,
+      firmware: this.firmware,
+      model_id: this.modelId,
+      last_error: this.lastError,
+      sysex_pacing_ms: this.sysexPacingMs,
+      live_midi_offset: this.liveMidiOffset,
+      playing: this.playing,
+      bpm: this.bpm,
+      swing: this.swing,
+      output_mode: this.outputMode,
+      send_midi_clock: this.sendMidiClock,
+      current_step: this.currentStep,
+      transfer_active: this.transferActive,
+      config: { ...this.config },
+      mo_cc74: { ...this.cc74 },
+    };
+  }
+
+  async connect({ in_port = null, out_port = null, simulate = false, device_model = null } = {}) {
+    this.stop();
+    if (this.inPort) this.inPort.onmidimessage = null;
+    this.inPort = null;
+    this.outPort = null;
+    this.lastError = "";
+
+    if (simulate) {
+      this.simulated = true;
+      this.connected = true;
+      this.inPortName = "Virtual TD-3-MO (WEB SIM)";
+      this.outPortName = "Virtual TD-3-MO (WEB SIM)";
+      this.deviceModel = device_model === "TD-3" ? "TD-3" : "TD-3-MO";
+      this.firmware = "1.3.7-WEB";
+      this._log("SYS", "INFO", `Connected to ${this.deviceModel} Web Simulator`);
+      const st = this.getStatus();
+      this.onEvent({ type: "status", status: st });
+      return st;
+    }
+
+    const ports = await this.scanPorts();
+    if (ports.error) {
+      this.simulated = false;
+      this.connected = false;
+      this.lastError = ports.error;
+      this._log("SYS", "ERROR", ports.error);
+      const st = this.getStatus();
+      this.onEvent({ type: "status", status: st });
+      return st;
+    }
+
+    const det = ports.detected_td3 || {};
+    const wantIn = in_port || det.input || "";
+    const wantOut = out_port || det.output || "";
+    const outObj = Array.from(this.midiAccess.outputs.values()).find((p) => p.name === wantOut) || null;
+    const inObj = Array.from(this.midiAccess.inputs.values()).find((p) => p.name === wantIn) || null;
+
+    if (!outObj) {
+      this.simulated = false;
+      this.connected = false;
+      this.lastError = "No TD-3 / TD-3-MO USB MIDI output port found. Connect via USB (close SynthTribe/DAW on Windows) or switch to Simulator.";
+      this._log("SYS", "ERROR", this.lastError);
+      const st = this.getStatus();
+      this.onEvent({ type: "status", status: st });
+      return st;
+    }
+
+    this.outPort = outObj;
+    this.inPort = inObj;
+    if (this.inPort) {
+      this.inPort.onmidimessage = (ev) => this._onMidiMessage(ev);
+    }
+    this.simulated = false;
+    this.connected = true;
+    this.inPortName = inObj ? inObj.name : "";
+    this.outPortName = outObj.name;
+    this.deviceModel = device_model === "TD-3" || device_model === "TD-3-MO"
+      ? device_model
+      : /mo/i.test(outObj.name) ? "TD-3-MO" : "TD-3";
+
+    this._log("SYS", "INFO", `Opened WebMIDI OUT=${this.outPortName} IN=${this.inPortName || "(none)"}`);
+    await this.identifyHardware();
+    const st = this.getStatus();
+    this.onEvent({ type: "status", status: st });
+    return st;
+  }
+
+  _onMidiMessage(ev) {
+    const data = ev.data;
+    if (!data || data.length === 0) return;
+    if (data[0] === 0xf0) {
+      const hex = Array.from(data.slice(0, 20)).map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+      this._log("RX", "SYSEX", `SysEx (${data.length}B)`, hex);
+      for (let i = this._rxWaiters.length - 1; i >= 0; i--) {
+        const w = this._rxWaiters[i];
+        if (w.predicate(data)) {
+          this._rxWaiters.splice(i, 1);
+          clearTimeout(w.timer);
+          w.resolve(data);
+          break;
+        }
+      }
+    }
+  }
+
+  _send(bytes, timestamp = undefined) {
+    if (this.simulated || !this.outPort) return;
+    try {
+      this.outPort.send(bytes, timestamp);
+    } catch (err) {
+      this.lastError = `WebMIDI send error: ${err.message}`;
+    }
+  }
+
+  _sendSysEx(bytes, summary) {
+    const hex = Array.from(bytes.slice(0, 20)).map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+    this._log("TX", "SYSEX", summary, hex);
+    this._send(bytes);
+  }
+
+  _waitSysEx(predicate, timeoutMs = 550) {
+    return new Promise((resolve) => {
+      const entry = { predicate, resolve, timer: null };
+      entry.timer = setTimeout(() => {
+        const idx = this._rxWaiters.indexOf(entry);
+        if (idx >= 0) this._rxWaiters.splice(idx, 1);
+        resolve(null);
+      }, timeoutMs);
+      this._rxWaiters.push(entry);
+    });
+  }
+
+  _flushNotes() {
+    const ch = this.config.midi_in_channel & 0x0f;
+    if (this._soundingNote !== null) {
+      this._send([0x80 | ch, this._soundingNote, 0]);
+      this._soundingNote = null;
+    }
+    this._send([0xb0 | ch, 123, 0]);
+  }
+
+  async identifyHardware() {
+    if (this.simulated) return;
+    this._flushNotes();
+    this._sendSysEx(buildGetProductName(this.modelId), "Get Product Name (0x06)");
+    const pReply = await this._waitSysEx((d) => d.length > 8 && d[7] === CMD_PRODUCT_NAME_RESP, 400);
+    if (pReply) {
+      const name = parseProductNameSysEx(pReply);
+      if (name) {
+        const portIsMo = /mo/i.test(this.outPortName) || /mo/i.test(this.inPortName);
+        this.deviceModel = /mo/i.test(name) || portIsMo ? "TD-3-MO" : "TD-3";
+      }
+    }
+    this._sendSysEx(buildGetFirmware(this.modelId), "Get Firmware (0x08)");
+    const fReply = await this._waitSysEx((d) => d.length > 8 && d[7] === CMD_FIRMWARE_RESP, 400);
+    if (fReply) {
+      const fw = parseFirmwareSysEx(fReply);
+      if (fw) this.firmware = fw;
+    }
+    this._sendSysEx(buildGetConfig(this.modelId), "Get Config (0x75)");
+    const cReply = await this._waitSysEx((d) => d.length > 17 && d[7] === CMD_CONFIG_RESP, 500);
+    if (cReply) {
+      const cfg = parseConfigSysEx(cReply);
+      if (cfg) this.config = cfg;
+    }
+  }
+
+  async readConfig() {
+    if (this.simulated) {
+      this._log("RX", "SYSEX", "Config Dump (WEB SIM)");
+      return { ...this.config };
+    }
+    await this.identifyHardware();
+    return { ...this.config };
+  }
+
+  async setClockSource(source) {
+    const src = Math.max(0, Math.min(3, Math.trunc(Number(source) || 0)));
+    this._sendSysEx(new Uint8Array([0xf0, 0x00, 0x20, 0x32, 0x00, 0x01, this.modelId & 0x7f, 0x1b, src, 0xf7]), `Set Clock Source=${src}`);
+    this.config.clock_source = src;
+    this.simBank.config.clock_source = src;
+    this.onEvent({ type: "status", status: this.getStatus() });
+    return src;
+  }
+
+  async writeConfig(cfg) {
+    this.stop();
+    const clean = defaultConfig(cfg);
+    this._flushNotes();
+    const msgs = buildConfigSetMessages(clean, this.modelId);
+    for (let i = 0; i < msgs.length; i++) {
+      this._sendSysEx(msgs[i], `Set Config #${i + 1}`);
+      if (!this.simulated) await sleep(30);
+    }
+    this.config = clean;
+    this.simBank.config = clean;
+    this.onEvent({ type: "status", status: this.getStatus() });
+    return clean;
+  }
+
+  async pullPattern(slotId, retries = 3) {
+    const [g, p] = gpFromSlotId(slotId);
+    if (this.simulated) {
+      this._log("RX", "SYSEX", `Pull ${slotId} (SIM)`);
+      return sanitizePattern(this.simBank.patterns[slotId], g, p);
+    }
+    this._flushNotes();
+    const req = buildGetPattern(g, p, this.modelId);
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      this._sendSysEx(req, `Pull ${slotId} (try ${attempt})`);
+      const reply = await this._waitSysEx(
+        (d) => d.length >= 123 && d[7] === CMD_PUT_PATTERN && (d[8] & 0x03) === g && (d[9] & 0x0f) === p,
+        550
+      );
+      if (reply) {
+        const parsed = parsePatternSysEx(reply);
+        if (parsed) return parsed;
+      }
+    }
+    throw new Error(`TD-3 did not respond to pattern pull for ${slotId}. Check USB cable and close SynthTribe.`);
+  }
+
+  async pushPattern(pat) {
+    const clean = sanitizePattern(pat);
+    if (this.simulated) {
+      this.simBank.patterns[clean.slot_id] = clean;
+      this._log("TX", "SYSEX", `Push ${clean.slot_id} (SIM)`);
+      return;
+    }
+    this._flushNotes();
+    this._sendSysEx(buildPutPattern(clean, this.modelId), `Push ${clean.slot_id}`);
+    await sleep(Math.max(30, this.sysexPacingMs));
+  }
+
+  async pullAll64() {
+    this.stop();
+    this._cancelTransfer = false;
+    this.transferActive = true;
+    const slots = allSlotIds();
+    const patterns = {};
+    try {
+      const cfg = await this.readConfig();
+      for (let i = 0; i < slots.length; i++) {
+        if (this._cancelTransfer) break;
+        const sid = slots[i];
+        patterns[sid] = await this.pullPattern(sid);
+        this.onEvent({ type: "transfer", op: "pull", done: i + 1, total: slots.length, slot_id: sid });
+        if (this.simulated) await sleep(8);
+      }
+      return sanitizeBank({ device_model: this.deviceModel, firmware: this.firmware, config: cfg, patterns });
+    } finally {
+      this.transferActive = false;
+      this.onEvent({ type: "transfer_done", op: "pull", cancelled: this._cancelTransfer });
+    }
+  }
+
+  async pushSlots(patterns) {
+    this.stop();
+    this._cancelTransfer = false;
+    this.transferActive = true;
+    let written = 0;
+    try {
+      for (let i = 0; i < patterns.length; i++) {
+        if (this._cancelTransfer) break;
+        await this.pushPattern(patterns[i]);
+        written++;
+        this.onEvent({ type: "transfer", op: "push", done: i + 1, total: patterns.length, slot_id: patterns[i].slot_id });
+        if (this.simulated) await sleep(8);
+      }
+      return written;
+    } finally {
+      this.transferActive = false;
+      this.onEvent({ type: "transfer_done", op: "push", written, cancelled: this._cancelTransfer });
+    }
+  }
+
+  cancelTransfer() {
+    this._cancelTransfer = true;
+  }
+
+  // ---------------- Live Playback & MIDI Clock ----------------
+
+  _velocities() {
+    const t = this.config.accent_velocity ?? 96;
+    const acc = Math.min(127, Math.max(t + 18, 100));
+    const norm = Math.max(1, Math.min(t - 22, 72));
+    return [acc <= t ? Math.min(127, t + 1) : acc, norm >= t ? Math.max(1, t - 1) : norm];
+  }
+
+  start() {
+    if (this.playing) return;
+    this.playing = true;
+    this._stepCounter = 0;
+    this.chainIndex = 0;
+    this._nextStepTime = performance.now();
+    if (this.sendMidiClock) {
+      this._send([0xfa]);
+      this._log("TX", "CLOCK", "MIDI Start (0xFA)");
+    }
+    this._timer = setInterval(() => this._schedulerTick(), 10);
+    this.onEvent({ type: "transport", playing: true, bpm: this.bpm });
+  }
+
+  stop() {
+    const was = this.playing;
+    this.playing = false;
+    this.currentStep = -1;
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    if (was && this.sendMidiClock) {
+      this._send([0xfc]);
+      this._log("TX", "CLOCK", "MIDI Stop (0xFC)");
+    }
+    this._flushNotes();
+    if (was) this.onEvent({ type: "transport", playing: false, step: -1 });
+  }
+
+  _schedulerTick() {
+    if (!this.playing) return;
+    const now = performance.now();
+    while (this._nextStepTime <= now + 18) {
+      const pat = this.patternChain.length ? this.patternChain[this.chainIndex % this.patternChain.length] : this.livePattern;
+      const stepIdx = this._stepCounter % pat.length;
+      const baseStepMs = pat.triplet ? (60000 / this.bpm) / 3 : (60000 / this.bpm) / 4;
+      const stepMs = !pat.triplet && this.swing > 0.501
+        ? baseStepMs * (stepIdx % 2 === 1 ? 2 * (1 - this.swing) : 2 * this.swing)
+        : baseStepMs;
+
+      this._fireStep(pat, stepIdx, stepMs, this._nextStepTime);
+
+      // Schedule 6 (or 4 for triplet) 24PPQ MIDI Clock pulses inside this step
+      if (this.sendMidiClock && !this.simulated && this.outPort) {
+        const pulses = pat.triplet ? 4 : 6;
+        const pInt = stepMs / pulses;
+        for (let k = 0; k < pulses; k++) {
+          this._send([0xf8], this._nextStepTime + k * pInt);
+        }
+      }
+
+      this._nextStepTime += stepMs;
+      this._stepCounter++;
+      if (this._stepCounter >= pat.length) {
+        this._stepCounter = 0;
+        if (this.patternChain.length) this.chainIndex = (this.chainIndex + 1) % this.patternChain.length;
+      }
+    }
+  }
+
+  _fireStep(pat, stepIdx, stepMs, whenMs) {
+    const st = pat.steps[stepIdx];
+    const prev = pat.steps[(stepIdx - 1 + pat.length) % pat.length];
+    const nxt = pat.steps[(stepIdx + 1) % pat.length];
+    this.currentStep = stepIdx;
+
+    this.onEvent({
+      type: "step",
+      step: stepIdx,
+      slot_id: pat.slot_id,
+      chain_index: this.patternChain.length ? this.chainIndex : -1,
+      length: pat.length,
+      triplet: pat.triplet,
+      pitch: st.pitch,
+      gate: st.gate,
+      accent: st.accent,
+      slide: st.slide,
+      prev_slide: prev.slide,
+      step_dur: stepMs / 1000,
+    });
+
+    if (this.outputMode !== "midi" && this.outputMode !== "both") return;
+    const ch = this.config.midi_in_channel & 0x0f;
+    const note = Math.max(0, Math.min(127, st.pitch + this.liveMidiOffset));
+    const [accVel, normVel] = this._velocities();
+
+    if (st.gate === "rest") {
+      if (this._soundingNote !== null) {
+        this._send([0x80 | ch, this._soundingNote, 0], whenMs);
+        this._soundingNote = null;
+      }
+      return;
+    }
+    if (st.gate === "tie") {
+      if (this._soundingNote !== null && !st.slide && nxt.gate !== "tie") {
+        this._send([0x80 | ch, this._soundingNote, 0], whenMs + stepMs * 0.55);
+        this._soundingNote = null;
+      }
+      return;
+    }
+
+    const vel = st.accent ? accVel : normVel;
+    const prevNote = this._soundingNote;
+    if (prevNote !== null && prev.slide) {
+      // Strict TD-3 Slide overlap: Note-On 10ms BEFORE previous Note-Off
+      this._send([0x90 | ch, note, vel], whenMs);
+      if (prevNote !== note) this._send([0x80 | ch, prevNote, 0], whenMs + 10);
+    } else {
+      if (prevNote !== null) this._send([0x80 | ch, prevNote, 0], whenMs);
+      this._send([0x90 | ch, note, vel], whenMs);
+    }
+    this._soundingNote = note;
+
+    if (!st.slide && nxt.gate !== "tie") {
+      const gateEnd = whenMs + stepMs * (st.accent ? 0.65 : 0.52);
+      this._send([0x80 | ch, note, 0], gateEnd);
+      this._soundingNote = null;
+    }
+  }
+
+  previewNote(pitch, accent = false, durationMs = 170) {
+    if (this.outputMode !== "midi" && this.outputMode !== "both") return;
+    const ch = this.config.midi_in_channel & 0x0f;
+    const note = Math.max(0, Math.min(127, pitch + this.liveMidiOffset));
+    const [accVel, normVel] = this._velocities();
+    const now = performance.now();
+    this._send([0x90 | ch, note, accent ? accVel : normVel], now);
+    this._send([0x80 | ch, note, 0], now + durationMs);
+  }
+
+  // ---------------- TD-3-MO CC 74 & Synced LFO ----------------
+
+  setCC74(val, force = false) {
+    const v = Math.max(0, Math.min(127, Math.round(Number(val) || 0)));
+    this.cc74.value = v;
+    this.cc74.lfo_center = v;
+    if (this.deviceModel !== "TD-3-MO") return v;
+    const now = performance.now();
+    if (force || (v !== this._cc74LastSent && now - this._cc74LastTime >= 24)) {
+      this._cc74LastSent = v;
+      this._cc74LastTime = now;
+      const ch = this.config.midi_in_channel & 0x0f;
+      this._send([0xb0 | ch, 74, v]);
+      this.onEvent({ type: "cc74", value: v });
+    }
+    return v;
+  }
+
+  _tickLfo() {
+    if (!this.cc74.lfo_enabled || this.deviceModel !== "TD-3-MO") return;
+    const barMs = (60000 / this.bpm) * 4;
+    const cycleMs = Math.max(100, barMs * this.cc74.lfo_rate_bars);
+    const prev = this._lfoPhase;
+    this._lfoPhase = (this._lfoPhase + 25 / cycleMs) % 1;
+    let wave = 0;
+    if (this.cc74.lfo_shape === "sine") wave = Math.sin(this._lfoPhase * 2 * Math.PI);
+    else if (this.cc74.lfo_shape === "triangle") wave = 1 - 4 * Math.abs(this._lfoPhase - 0.5);
+    else if (this.cc74.lfo_shape === "saw") wave = 1 - 2 * this._lfoPhase;
+    else if (this.cc74.lfo_shape === "square") wave = this._lfoPhase < 0.5 ? 1 : -1;
+    else {
+      if (this._lfoPhase < prev) this._lfoSh = Math.random() * 2 - 1;
+      wave = this._lfoSh;
+    }
+    const v = Math.max(0, Math.min(127, Math.round(this.cc74.lfo_center + wave * this.cc74.lfo_depth)));
+    if (v !== this._cc74LastSent) {
+      this._cc74LastSent = v;
+      this.cc74.value = v;
+      const ch = this.config.midi_in_channel & 0x0f;
+      this._send([0xb0 | ch, 74, v]);
+      this.onEvent({ type: "cc74", value: v });
+    }
+  }
+}
