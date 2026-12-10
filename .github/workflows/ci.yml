@@ -10,10 +10,10 @@ jobs:
   test-and-audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -24,7 +24,7 @@ jobs:
         run: pytest -v
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
 
@@ -39,7 +39,8 @@ jobs:
 
       - name: Privacy & Leak Audit
         run: |
-          if grep -rnE "C:\\\\Users|/Users/|/home/|@gmail\.com|@outlook\.com|BEGIN PRIVATE KEY" acid303/ frontend/ web/ tests/ README.md SECURITY.md; then
+          # Only files tracked by git (generated .pyc files contain the runner's own paths).
+          if git grep -nIE "C:\\\\Users|/Users/|/home/|@gmail\.com|@outlook\.com|BEGIN PRIVATE KEY" -- . ':!.github/workflows/ci.yml'; then
             echo "ERROR: Personal path, email, or private key detected!"
             exit 1
           fi
