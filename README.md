@@ -8,6 +8,8 @@ An editor, librarian and backup tool for the **Behringer TD-3** and **TD-3-MO** 
 
 It also works **without a TD-3** (built-in simulator), so you can try everything first.
 
+**▶ Try it online: https://dmtvision.github.io/smiley-303/** (web edition, nothing to install — use Chrome, Edge or Opera to control a TD-3 over USB).
+
 > Not affiliated with or endorsed by Behringer / Music Tribe. "TD-3", "TD-3-MO" and "SynthTribe" are their trademarks, used here only to name the hardware this tool talks to.
 
 Available in **two 100% file-compatible editions**:
@@ -19,7 +21,7 @@ Available in **two 100% file-compatible editions**:
 ## Quick Start
 
 ### Option A — Static Web Edition (`web/`)
-No installation required:
+No installation required. Open **https://dmtvision.github.io/smiley-303/** (published automatically from `web/` on every push to `main`), or host it yourself:
 - Host the `web/` directory on **GitHub Pages**, **Cloudflare Pages**, **Netlify**, or any HTTPS static server (see [`web/README.txt`](web/README.txt)).
 - Open in **Chrome, Edge, or Opera** over HTTPS (or `http://localhost`) for direct USB **WebMIDI SysEx** control of your TD-3 / TD-3-MO, or use the built-in **Web Simulator** in any modern browser.
 - Every backup and snapshot remains 100% private inside your browser (`IndexedDB`) with strict CSP `connect-src 'none'`.
