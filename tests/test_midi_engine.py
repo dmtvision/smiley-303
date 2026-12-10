@@ -1,0 +1,113 @@
+"""Live MIDI note streaming: the TD-3 must never be left with a note held (stuck note)."""
+
+import mido
+import pytest
+
+import acid303.midi_engine as midi_engine
+from acid303.generator import generate_pattern
+from acid303.midi_engine import MidiEngine
+from acid303.models import Pattern, Step
+
+
+class _InlineThread:
+    """Runs the engine's delayed slide note-off at once (same order: new Note On, then old Note Off)."""
+
+    def __init__(self, target, args=(), daemon=None):
+        self.target, self.args = target, args
+
+    def start(self):
+        self.target(*self.args)
+
+
+
+class FakePort:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, msg):
+        self.sent.append(msg)
+
+    def close(self):
+        pass
+
+
+def _engine():
+    eng = MidiEngine(on_event=lambda e: None)
+    eng.shutdown()  # stop the background sequencer thread: steps are triggered by hand here
+    port = FakePort()
+    eng._out_port = port
+    eng.simulated = False
+    eng.connected = True
+    return eng, port
+
+
+def _play(eng, pat, loops=2):
+    """Trigger every step like the sequencer does, servicing scheduled note-offs in between."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(midi_engine.threading, "Thread", _InlineThread)
+        mp.setattr(midi_engine.time, "sleep", lambda s: None)
+        _play_steps(eng, pat, loops)
+    eng.stop_playback()
+
+
+def _play_steps(eng, pat, loops):
+    for _ in range(loops):
+        for i in range(pat.length):
+            if eng._pending_note_off_at is not None:
+                _, note = eng._pending_note_off_at
+                eng._pending_note_off_at = None
+                eng._send_raw_msg(mido.Message("note_off", note=note, velocity=0))
+                if eng._currently_sounding_note == note:
+                    eng._currently_sounding_note = None
+            eng._trigger_step(pat, i, 0.11, "midi")
+
+
+def _check_balanced(sent):
+    """Model a synth that counts key presses: every Note On needs exactly one Note Off."""
+    held = {}
+    for msg in sent:
+        if msg.type == "note_on" and msg.velocity > 0:
+            assert held.get(msg.note, 0) == 0, f"Note On {msg.note} sent while it is already held"
+            held[msg.note] = 1
+        elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+            held[msg.note] = 0
+    assert not any(held.values()), f"notes left held after stop: {held}"
+
+
+def test_slide_into_same_pitch_does_not_leave_a_stuck_note():
+    steps = [Step(pitch=21, gate="note", slide=True), Step(pitch=21, gate="note", accent=True)]
+    steps += [Step(pitch=24, gate="note") for _ in range(14)]
+    eng, port = _engine()
+    _play(eng, Pattern(group=0, pattern=0, length=16, steps=steps))
+    _check_balanced(port.sent)
+
+
+def test_tie_then_slide_into_held_pitch_does_not_leave_a_stuck_note():
+    steps = [
+        Step(pitch=21, gate="note"),
+        Step(pitch=21, gate="tie", slide=True),
+        Step(pitch=21, gate="note"),
+    ] + [Step(pitch=24, gate="rest") for _ in range(13)]
+    eng, port = _engine()
+    _play(eng, Pattern(group=0, pattern=0, length=16, steps=steps))
+    _check_balanced(port.sent)
+
+
+def test_generated_patterns_never_leave_stuck_notes():
+    for genre in ("acid_techno", "acid_house", "psytrance_rolling"):
+        for seed in range(40):
+            pat = generate_pattern(genre_key=genre, root_note="A", scale_key="minor_pentatonic", chaos=0.35, seed=seed)
+            eng, port = _engine()
+            _play(eng, pat)
+            _check_balanced(port.sent)
+
+
+def test_stop_releases_every_note_the_engine_turned_on():
+    eng, port = _engine()
+    eng._send_raw_msg(mido.Message("note_on", note=40, velocity=90))
+    eng._send_raw_msg(mido.Message("note_on", note=45, velocity=90))
+    eng._currently_sounding_note = 45
+    eng._playing = True
+    eng.stop_playback()
+    offs = {m.note for m in port.sent if m.type == "note_off"}
+    assert {40, 45} <= offs

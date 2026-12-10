@@ -27,7 +27,7 @@ import {
   sanitizePattern,
 } from "../web/js/sysex_codec.js";
 import { WebBackupVault, diffBanks } from "../web/js/web_vault.js";
-import { buildStarterBank } from "../web/js/webmidi_engine.js";
+import { WebMidiEngine, buildStarterBank } from "../web/js/webmidi_engine.js";
 import { HELP_TEXT, SHORTCUTS } from "../web/js/help_text.js";
 import { readFileSync, readdirSync } from "node:fs";
 
@@ -119,5 +119,38 @@ for (const selector of Object.keys(HELP_TEXT)) {
   }
 }
 assert.ok(SHORTCUTS.length >= 5);
+
+// Live MIDI: never send a Note On for a note that is already held, and release everything on stop
+// (a note left held on the TD-3 made it go silent: every following note became a legato slide).
+function checkBalanced(sent, label) {
+  const held = new Map();
+  for (const [status, note, vel] of sent) {
+    const kind = status & 0xf0;
+    if (kind === 0x90 && vel > 0) {
+      assert.ok(!held.get(note), `${label}: Note On ${note} sent while already held`);
+      held.set(note, true);
+    } else if (kind === 0x80 || kind === 0x90) {
+      held.set(note, false);
+    }
+  }
+  assert.ok(![...held.values()].some(Boolean), `${label}: notes left held after stop`);
+}
+for (const genre of ["acid_techno", "acid_house", "psytrance_rolling"]) {
+  for (let seed = 0; seed < 40; seed++) {
+    const eng = new WebMidiEngine(() => {});
+    clearInterval(eng._lfoTimer);
+    const sent = [];
+    eng.outPort = { send: (bytes) => sent.push(bytes) };
+    eng.simulated = false;
+    eng.outputMode = "midi";
+    const p = generatePattern({ genre, root_note: "A", seed });
+    eng.playing = true;
+    for (let loop = 0; loop < 2; loop++) {
+      for (let i = 0; i < p.length; i++) eng._fireStep(p, i, 110, 0);
+    }
+    eng.stop();
+    checkBalanced(sent, `${genre} seed ${seed}`);
+  }
+}
 
 console.log("ALL WEB MODULE TESTS PASSED!");

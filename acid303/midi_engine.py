@@ -22,7 +22,7 @@ import queue
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import mido
 
@@ -173,6 +173,8 @@ class MidiEngine:
         self._current_step: int = -1
         self._currently_sounding_note: Optional[int] = None
         self._pending_note_off_at: Optional[Tuple[float, int]] = None
+        # Notes we sent a Note On for and not yet a Note Off (see _send_raw_msg / _flush_all_notes).
+        self._held_notes: Set[int] = set()
 
         # TD-3-MO CC 74 Filter Cutoff & Synced LFO state
         self._cc74_value: int = 64
@@ -400,6 +402,11 @@ class MidiEngine:
                 port.send(msg)
             except Exception as exc:
                 self.last_error = f"MIDI send error: {exc}"
+                return
+            if msg.type == "note_on" and msg.velocity > 0:
+                self._held_notes.add(msg.note)
+            elif msg.type in ("note_on", "note_off"):
+                self._held_notes.discard(msg.note)
 
     def _send_sysex(self, payload: Sequence[int], summary: str = "") -> None:
         hex_str = " ".join(f"{b:02X}" for b in payload[:20])
@@ -433,10 +440,16 @@ class MidiEngine:
                 continue
 
     def _flush_all_notes(self) -> None:
+        # Release every note we turned on, one by one: the TD-3 does not seem to act on
+        # "All Notes Off" (CC 123) alone, and a note left held makes every following note
+        # legato (no new attack), so the TD-3 goes silent.
         ch = self.hardware_config.midi_in_channel & 0x0F
+        held = set(self._held_notes)
         if self._currently_sounding_note is not None:
-            self._send_raw_msg(mido.Message("note_off", note=self._currently_sounding_note, velocity=0, channel=ch))
-            self._currently_sounding_note = None
+            held.add(self._currently_sounding_note)
+        for note in sorted(held):
+            self._send_raw_msg(mido.Message("note_off", note=note, velocity=0, channel=ch))
+        self._currently_sounding_note = None
         self._pending_note_off_at = None
         self._send_raw_msg(mido.Message("control_change", control=123, value=0, channel=ch))
 
@@ -707,6 +720,8 @@ class MidiEngine:
             return
         ch = self.hardware_config.midi_in_channel & 0x0F
         midi_note = max(0, min(127, int(pitch) + self.live_midi_offset))
+        if midi_note in self._held_notes:
+            return  # already sounding (sequencer): a second Note On would leave it stuck
         acc_vel, norm_vel = self._compute_velocities()
         vel = acc_vel if accent else norm_vel
         self._send_raw_msg(mido.Message("note_on", note=midi_note, velocity=vel, channel=ch))
@@ -944,7 +959,12 @@ class MidiEngine:
         vel = acc_vel if st.accent else norm_vel
         prev_note = self._currently_sounding_note
 
-        if prev_note is not None and prev_st.slide:
+        if prev_note is not None and prev_st.slide and prev_note == midi_note:
+            # Slide into the same pitch: the key is already held, so keep holding it (the TD-3's
+            # own sequencer does the same). Sending a second Note On here, with only one Note Off
+            # later, left the note stuck on the TD-3, which then went silent until power-off.
+            pass
+        elif prev_note is not None and prev_st.slide:
             # STRICT TD-3 SLIDE PHYSICS: Send new Note-On BEFORE previous Note-Off (~10ms overlap)!
             self._send_raw_msg(mido.Message("note_on", note=midi_note, velocity=vel, channel=ch))
             self._currently_sounding_note = midi_note

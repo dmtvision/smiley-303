@@ -111,6 +111,8 @@ export class WebMidiEngine {
     this.chainIndex = 0;
     this.currentStep = -1;
     this._soundingNote = null;
+    // Notes we sent (or scheduled) a Note On for and not yet a Note Off. See _send / _flushNotes.
+    this._heldNotes = new Set();
     this._timer = null;
     this._nextStepTime = 0;
     this._stepCounter = 0;
@@ -282,7 +284,11 @@ export class WebMidiEngine {
       this.outPort.send(bytes, timestamp);
     } catch (err) {
       this.lastError = `WebMIDI send error: ${err.message}`;
+      return;
     }
+    const kind = bytes[0] & 0xf0;
+    if (kind === 0x90 && bytes[2] > 0) this._heldNotes.add(bytes[1]);
+    else if (kind === 0x80 || kind === 0x90) this._heldNotes.delete(bytes[1]);
   }
 
   _sendSysEx(bytes, summary) {
@@ -304,11 +310,19 @@ export class WebMidiEngine {
   }
 
   _flushNotes() {
+    // Release every note we turned on, one by one: the TD-3 does not seem to act on
+    // "All Notes Off" (CC 123) alone, and a note left held makes every following note legato
+    // (no new attack), so the TD-3 goes silent. Sent again a little later to also cover
+    // Note Ons the scheduler had already queued a few ms ahead.
     const ch = this.config.midi_in_channel & 0x0f;
-    if (this._soundingNote !== null) {
-      this._send([0x80 | ch, this._soundingNote, 0]);
-      this._soundingNote = null;
+    const held = new Set(this._heldNotes);
+    if (this._soundingNote !== null) held.add(this._soundingNote);
+    const later = performance.now() + 60;
+    for (const note of held) {
+      this._send([0x80 | ch, note, 0]);
+      this._send([0x80 | ch, note, 0], later);
     }
+    this._soundingNote = null;
     this._send([0xb0 | ch, 123, 0]);
   }
 
@@ -564,7 +578,10 @@ export class WebMidiEngine {
 
     const vel = st.accent ? accVel : normVel;
     const prevNote = this._soundingNote;
-    if (prevNote !== null && prev.slide) {
+    if (prevNote !== null && prev.slide && prevNote === note) {
+      // Slide into the same pitch: the key is already held, keep holding it. A second Note On
+      // with only one Note Off later left the note stuck on the TD-3, which then went silent.
+    } else if (prevNote !== null && prev.slide) {
       // Strict TD-3 Slide overlap: Note-On 10ms BEFORE previous Note-Off
       this._send([0x90 | ch, note, vel], whenMs);
       if (prevNote !== note) this._send([0x80 | ch, prevNote, 0], whenMs + 10);
@@ -585,6 +602,7 @@ export class WebMidiEngine {
     if (this.outputMode !== "midi" && this.outputMode !== "both") return;
     const ch = this.config.midi_in_channel & 0x0f;
     const note = Math.max(0, Math.min(127, pitch + this.liveMidiOffset));
+    if (this._heldNotes.has(note)) return; // already sounding: a second Note On would leave it stuck
     const [accVel, normVel] = this._velocities();
     const now = performance.now();
     this._send([0x90 | ch, note, accent ? accVel : normVel], now);
