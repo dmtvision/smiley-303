@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,7 +32,7 @@ from .generator import (
     shift_pattern,
     transpose_pattern,
 )
-from .midi_engine import MidiEngine, build_starter_bank
+from .midi_engine import MidiEngine, TransferCancelled, TransferError, build_starter_bank
 from .models import (
     Bank64,
     HardwareConfig,
@@ -42,12 +42,14 @@ from .models import (
     slot_id_from_gp,
 )
 from .sysex import (
+    build_put_pattern,
     decode_seq_file,
     decode_syx_patterns,
     encode_seq_file,
     encode_syx_patterns,
     export_pattern_to_midi,
     import_pattern_from_midi,
+    parse_pattern_sysex,
 )
 from .vault import BackupVault
 
@@ -65,6 +67,9 @@ class AppContext:
         self._save_timer: Optional[threading.Timer] = None
         # Maps slot_id -> last known hardware signature (from Pull or Push)
         self.hw_signatures: Dict[str, str] = {}
+        # Maps slot_id -> signatures of what this app last wrote there. Such content came from the
+        # app, so it needs no backup before the next push overwrites it.
+        self.written_signatures: Dict[str, Set[str]] = {}
 
         # Load last working bank or initialize starter acid bank + initial snapshot
         loaded = self.vault.load_working_bank()
@@ -135,6 +140,66 @@ class AppContext:
             self._save_timer.daemon = True
             self._save_timer.start()
 
+    def flush_pending_save(self) -> None:
+        """Write a save that is still waiting for its delay (called when the app closes)."""
+        with self._bank_lock:
+            timer, self._save_timer = self._save_timer, None
+            if timer is not None and timer.is_alive():
+                timer.cancel()
+                self.vault.save_working_bank(self.bank)
+
+    def sync_engine(self, slot_id: Optional[str] = None) -> None:
+        """Make playback follow the bank after an edit (of one slot, or of any slot if omitted)."""
+        if slot_id is None or slot_id.upper() == self.active_slot:
+            self.engine.set_live_pattern(self.bank.get(self.active_slot))
+        self.engine.refresh_chain(self.bank)
+
+    def backup_device_slots(self, patterns: List[Pattern]) -> Optional[Dict[str, Any]]:
+        """Before a push: save what the TD-3 holds in these slots, if the push would destroy it.
+
+        Raises (and so prevents the push) if the TD-3 does not answer. Without a MIDI input port
+        the TD-3 cannot be read at all: the push is allowed, as before, without this backup.
+        """
+        if not self.engine.simulated and not self.engine.in_port_name:
+            return None
+        on_device = self.engine.read_slots([p.slot_id for p in patterns])
+        at_risk = []
+        for pat in patterns:
+            old = on_device[pat.slot_id]
+            sig = old.hardware_signature()
+            if not old.is_empty() and sig != pat.hardware_signature() and sig not in self.written_signatures.get(pat.slot_id, set()):
+                at_risk.append(pat.slot_id)
+        if not at_risk:
+            return None
+        bank = Bank64.from_dict(self.bank.to_dict())
+        for sid in at_risk:
+            bank.set(sid, on_device[sid])
+        shown = ", ".join(at_risk[:16]) + ("..." if len(at_risk) > 16 else "")
+        return self.vault.create_snapshot(
+            bank,
+            label=f"TD-3 before push ({len(at_risk)} slot{'s' if len(at_risk) > 1 else ''})",
+            kind="auto_pre_push",
+            notes=f"What the TD-3 held in {shown} just before it was overwritten. Other slots: the app's bank.",
+        )
+
+    def push(self, patterns: List[Pattern]) -> int:
+        """Write patterns to the TD-3 and remember what it now holds, even if it stops part-way."""
+        written = 0
+        try:
+            written = self.engine.push_slots(patterns)
+        except TransferError as exc:
+            written = exc.written
+            raise
+        finally:
+            for pat in patterns[:written]:
+                sig = pat.hardware_signature()
+                self.hw_signatures[pat.slot_id] = sig
+                # The TD-3 format cannot hold every combination (tie + slide), so also remember
+                # the signature the pattern has once read back.
+                stored = parse_pattern_sysex(build_put_pattern(pat))
+                self.written_signatures[pat.slot_id] = {sig, stored.hardware_signature() if stored else sig}
+        return written
+
     def diff_vs_latest_snapshot(self) -> Optional[Dict[str, Any]]:
         snaps = self.vault.list_snapshots(limit=1)
         if not snaps:
@@ -181,9 +246,14 @@ class ClearSlotsRequest(BaseModel):
     slot_ids: List[str]
 
 
+class PutSlotsRequest(BaseModel):
+    patterns: List[Dict[str, Any]]
+
+
 class PushSlotsRequest(BaseModel):
     slot_ids: Optional[List[str]] = None  # None = push all 64
     auto_snapshot: bool = True
+    backup_device: Optional[bool] = None  # Save what the push overwrites; None = same as auto_snapshot
     snapshot_note: str = ""
 
 
@@ -299,6 +369,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         ctx.loop = asyncio.get_running_loop()
         yield
         ctx.engine.shutdown()
+        ctx.flush_pending_save()
 
     app = FastAPI(title="SMILEY-303", version="1.0.0", lifespan=lifespan)
     app.state.ctx = ctx
@@ -312,6 +383,14 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         if request.url.path == "/" or request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
+
+    @app.exception_handler(TransferCancelled)
+    async def on_transfer_cancelled(_request, exc: TransferCancelled):
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(TransferError)
+    async def on_transfer_error(_request, exc: TransferError):
+        return JSONResponse(status_code=504, content={"detail": str(exc)})
 
     if FRONTEND_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
@@ -408,8 +487,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         ctx.bank.set(slot_id, pat)
         ctx.hw_signatures[pat.slot_id] = pat.hardware_signature()
         ctx.save_working()
-        if ctx.active_slot == pat.slot_id:
-            ctx.engine.set_live_pattern(pat)
+        ctx.sync_engine(pat.slot_id)
         return {
             "pattern": pat.to_dict(),
             "hw_signatures": ctx.hw_signatures,
@@ -422,6 +500,17 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             pulled = await asyncio.to_thread(ctx.engine.pull_all_64)
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail=str(exc))
+        except TransferCancelled as exc:
+            raise TransferCancelled(f"{exc} Your patterns were not changed.") from exc
+        # The pull replaces the whole working bank: keep edits that are in no backup yet.
+        diff = ctx.diff_vs_latest_snapshot()
+        if diff is None or diff["total_changed"]:
+            ctx.vault.create_snapshot(
+                ctx.bank,
+                label="Pre-Pull (app bank)",
+                kind="pre_restore",
+                notes="Your patterns in the app just before they were replaced by the TD-3's.",
+            )
         with ctx._bank_lock:
             # Carry over local names/tags/patches where hardware pattern bytes are unchanged
             for sid in all_slot_ids():
@@ -442,7 +531,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             kind="hardware_pull",
             notes="Full 64-pattern + configuration pull from hardware.",
         )
-        ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+        ctx.sync_engine()
         return {
             "bank": ctx.bank.to_dict(),
             "hw_signatures": ctx.hw_signatures,
@@ -465,6 +554,9 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             raise HTTPException(status_code=400, detail="No valid slots selected for push")
 
         snap = None
+        device_snap = None
+        if req.auto_snapshot if req.backup_device is None else req.backup_device:
+            device_snap = await _backup_device(patterns)
         if req.auto_snapshot:
             snap = ctx.vault.create_snapshot(
                 ctx.bank,
@@ -473,17 +565,22 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
                 notes=req.snapshot_note or f"Automatic safety snapshot before pushing {len(patterns)} slot(s).",
             )
 
-        written = await asyncio.to_thread(ctx.engine.push_slots, patterns)
-        for pat in patterns[:written]:
-            ctx.hw_signatures[pat.slot_id] = pat.hardware_signature()
+        written = await asyncio.to_thread(ctx.push, patterns)
         return {
             "written": written,
             "total": len(patterns),
             "hw_signatures": ctx.hw_signatures,
             "snapshot": snap,
+            "device_snapshot": device_snap,
             "snapshots": ctx.vault.list_snapshots(limit=100),
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),
         }
+
+    async def _backup_device(patterns: List[Pattern]) -> Optional[Dict[str, Any]]:
+        try:
+            return await asyncio.to_thread(ctx.backup_device_slots, patterns)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=f"Nothing was written. {exc}")
 
     @app.post("/api/hardware/cancel-transfer")
     async def cancel_transfer():
@@ -499,6 +596,8 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+        scratch_pat = src.clone(group=sg, pattern=sp)
+        await _backup_device([scratch_pat])
         # Safety snapshot before touching scratch slot
         ctx.vault.create_snapshot(
             ctx.bank,
@@ -506,8 +605,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             kind="auto_pre_push",
             notes=f"Auto-backup before auditioning {req.slot_id} on hardware scratch slot {req.scratch_slot}.",
         )
-        scratch_pat = src.clone(group=sg, pattern=sp)
-        await asyncio.to_thread(ctx.engine.push_pattern, scratch_pat)
+        await asyncio.to_thread(ctx.push, [scratch_pat])
         ctx.engine.set_transport_params(output_mode="hw_scratch", send_midi_clock=True)
         ctx.engine.set_live_pattern(scratch_pat)
         if req.start_clock:
@@ -557,14 +655,29 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         warnings = pat.sanitize_hardware_edge_cases()
         saved = ctx.bank.set(slot_id, pat)
         # Update live MIDI engine FIRST (0ms latency!) before background SQLite save
-        if ctx.active_slot == saved.slot_id:
-            ctx.engine.set_live_pattern(saved)
+        ctx.sync_engine(saved.slot_id)
         ctx.save_working(immediate=False)
         return {
             "pattern": saved.to_dict(),
             "warnings": warnings,
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),
         }
+
+    @app.put("/api/bank/slots")
+    async def update_slots(req: PutSlotsRequest):
+        """Put several patterns back at once (undo of a copy, erase, import or arc)."""
+        restored = []
+        for raw in req.patterns:
+            try:
+                g, p = gp_from_slot_id(str(raw.get("slot_id", "")))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            restored.append(Pattern.from_dict({**raw, "group": g, "pattern": p}))
+        for pat in restored:
+            ctx.bank.set(pat.slot_id, pat)
+        ctx.save_working()
+        ctx.sync_engine()
+        return {"bank": ctx.bank.to_dict(), "diff_vs_latest": ctx.diff_vs_latest_snapshot()}
 
     @app.post("/api/bank/copy")
     async def copy_or_swap_slot(req: CopySwapRequest):
@@ -579,7 +692,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         if req.swap:
             ctx.bank.set(req.src, dst_p)
         ctx.save_working()
-        ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+        ctx.sync_engine()
         return {"bank": ctx.bank.to_dict(), "diff_vs_latest": ctx.diff_vs_latest_snapshot()}
 
     @app.post("/api/bank/clear")
@@ -591,7 +704,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             except ValueError:
                 continue
         ctx.save_working()
-        ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+        ctx.sync_engine()
         return {"bank": ctx.bank.to_dict(), "diff_vs_latest": ctx.diff_vs_latest_snapshot()}
 
     # --- Transport & Live Playback ---
@@ -601,7 +714,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             try:
                 gp_from_slot_id(req.active_slot)
                 ctx.active_slot = req.active_slot.upper()
-                ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+                ctx.sync_engine()
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
 
@@ -670,8 +783,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         if req.commit:
             ctx.bank.set(req.slot_id, pat)
             ctx.save_working()
-            if ctx.active_slot == pat.slot_id:
-                ctx.engine.set_live_pattern(pat)
+            ctx.sync_engine(pat.slot_id)
         preset = GENRES.get(req.genre)
         return {
             "pattern": pat.to_dict(),
@@ -693,7 +805,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         for p in pats:
             ctx.bank.set(p.slot_id, p)
         ctx.save_working()
-        ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+        ctx.sync_engine()
         return {
             "patterns": [p.to_dict() for p in pats],
             "bank": ctx.bank.to_dict(),
@@ -731,8 +843,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
 
         ctx.bank.set(req.slot_id, res)
         ctx.save_working()
-        if ctx.active_slot == res.slot_id:
-            ctx.engine.set_live_pattern(res)
+        ctx.sync_engine(res.slot_id)
         return {"pattern": res.to_dict(), "diff_vs_latest": ctx.diff_vs_latest_snapshot()}
 
     # --- Backup Vault ---
@@ -819,16 +930,25 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             raise HTTPException(status_code=400, detail="Invalid restore mode or parameters")
 
         ctx.save_working()
-        ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+        ctx.sync_engine()
 
         pushed = 0
+        push_error = ""  # The app's bank is restored either way, so the reply must carry it
         if req.push_to_hardware and restored_slots:
             pats = [ctx.bank.get(sid) for sid in restored_slots]
-            pushed = await asyncio.to_thread(ctx.engine.push_slots, pats)
+            try:
+                await _backup_device(pats)
+                pushed = await asyncio.to_thread(ctx.push, pats)
+            except HTTPException as exc:
+                push_error = str(exc.detail)
+            except (TransferError, TransferCancelled) as exc:
+                push_error = str(exc)
 
         return {
             "restored_count": len(restored_slots),
+            "push_error": push_error,
             "pushed_to_hardware": pushed,
+            "hw_signatures": ctx.hw_signatures,
             "bank": ctx.bank.to_dict(),
             "snapshots": ctx.vault.list_snapshots(limit=150),
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),
@@ -880,7 +1000,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             )
             ctx.bank = Bank64.from_dict(imported_bank.to_dict())
             ctx.save_working()
-            ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+            ctx.sync_engine()
 
         return {
             "snapshot": snap,
@@ -952,6 +1072,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
                     return sid
             return "1A1"
 
+        before = Bank64.from_dict(ctx.bank.to_dict())
         errors: List[str] = []
         uploads = [(f.filename or "pattern", await _read_upload(f)) for f in files]
         for filename, raw in uploads:
@@ -973,11 +1094,18 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         if not imported_ids:
             raise HTTPException(status_code=400, detail="Nothing imported. " + "; ".join(errors))
 
+        ctx.vault.create_snapshot(
+            before,
+            label=f"Pre-Import Backup ({len(imported_ids)} slot{'s' if len(imported_ids) > 1 else ''})",
+            kind="pre_restore",
+            notes="Your patterns just before importing " + ", ".join(name for name, _ in uploads)[:300],
+        )
         ctx.save_working()
-        ctx.engine.set_live_pattern(ctx.bank.get(ctx.active_slot))
+        ctx.sync_engine()
         return {
             "imported_slots": imported_ids,
             "errors": errors,
+            "snapshots": ctx.vault.list_snapshots(limit=150),
             "bank": ctx.bank.to_dict(),
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),
         }
@@ -1031,8 +1159,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
                     pat = Pattern.from_dict(msg["pattern"])
                     pat.sanitize_hardware_edge_cases()
                     saved = ctx.bank.set(pat.slot_id, pat)
-                    if ctx.active_slot == saved.slot_id:
-                        ctx.engine.set_live_pattern(saved)
+                    ctx.sync_engine(saved.slot_id)
                     ctx.save_working(immediate=False)
         except WebSocketDisconnect:
             pass

@@ -276,8 +276,8 @@ export class SequencerView {
             <div class="row-between">
               <div class="row">
                 <span class="gen-label">TRANSFORM</span>
-                <button class="btn-mini" data-tx="shift" data-delta="-1" title="Shift Left ([)">◀ SHIFT</button>
-                <button class="btn-mini" data-tx="shift" data-delta="1" title="Shift Right (])">SHIFT ▶</button>
+                <button class="btn-mini" data-tx="shift" data-delta="-1" title="Shift the pattern one step left (←)">◀ SHIFT</button>
+                <button class="btn-mini" data-tx="shift" data-delta="1" title="Shift the pattern one step right (→)">SHIFT ▶</button>
                 <button class="btn-mini" data-tx="transpose" data-semi="-12">OCT -</button>
                 <button class="btn-mini" data-tx="transpose" data-semi="12">OCT +</button>
                 <button class="btn-mini" data-tx="transpose" data-semi="-1" title="Transpose Down (↓)">-1</button>
@@ -414,6 +414,7 @@ export class SequencerView {
     });
 
     q("#btn-hw-scratch").addEventListener("click", async () => {
+      await this.app.flushEdits();
       const res = await this.app.api("/api/hardware/audition-scratch", {
         method: "POST",
         body: JSON.stringify({ slot_id: this.app.state.activeSlot, scratch_slot: "4B8", start_clock: true }),
@@ -560,6 +561,7 @@ export class SequencerView {
   }
 
   async runGenerate() {
+    await this.app.flushEdits();
     const body = {
       slot_id: this.app.state.activeSlot,
       genre: this.genState.genre,
@@ -582,6 +584,7 @@ export class SequencerView {
       this.app.state.diffVsLatest = res.diff_vs_latest;
       this.app.audio.updatePatch(res.pattern.patch);
       this.app.renderAll();
+      this.app.scheduleAutoWrite(res.pattern.slot_id);
       this.app.toast(`Generated ${res.pattern.name} (${res.pattern.length} steps${res.pattern.triplet ? " · Triplet" : ""})`);
     }
   }
@@ -589,6 +592,18 @@ export class SequencerView {
   async runGenerateArc() {
     const cur = this.app.getActivePattern();
     const sec = cur.pattern < 8 ? "A" : "B";
+    const ids = Array.from({ length: 8 }, (_, i) => `${cur.group + 1}${sec}${i + 1}`);
+    const used = ids.filter((sid) => !this.app.state.bank.patterns[sid].empty);
+    if (used.length) {
+      const ok = await this.app.confirmModal(
+        "FILL 8× ARC",
+        `This replaces the 8 patterns of Group ${cur.group + 1} Section ${sec} (${ids[0]}-${ids[7]}), ${used.length} of them already in use.\n\nOnly the app changes, not the TD-3.`,
+        "⚡ REPLACE 8 PATTERNS"
+      );
+      if (!ok) return;
+    }
+    await this.app.flushEdits();
+    const undo = this.app.rememberSlots(ids);
     const body = {
       group: cur.group,
       section: sec,
@@ -603,11 +618,12 @@ export class SequencerView {
       this.app.state.diffVsLatest = res.diff_vs_latest;
       this.app.audio.updatePatch(this.app.getActivePattern().patch);
       this.app.renderAll();
-      this.app.toast(`Generated 8-variation performance arc across Group ${cur.group + 1} Section ${sec} (Intro → Climax)`);
+      this.app.toast(`Generated 8-variation performance arc across Group ${cur.group + 1} Section ${sec} (Intro → Climax)`, false, undo);
     }
   }
 
   async runTransform(params) {
+    await this.app.flushEdits();
     const res = await this.app.api("/api/transform", {
       method: "POST",
       body: JSON.stringify({ slot_id: this.app.state.activeSlot, ...params }),
@@ -617,6 +633,7 @@ export class SequencerView {
       this.app.state.bank.patterns[res.pattern.slot_id] = res.pattern;
       this.app.state.diffVsLatest = res.diff_vs_latest;
       this.app.renderAll();
+      this.app.scheduleAutoWrite(res.pattern.slot_id);
     }
   }
 

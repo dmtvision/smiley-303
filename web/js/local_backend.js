@@ -23,6 +23,7 @@ import {
 import {
   MAX_UPLOAD_BYTES,
   allSlotIds,
+  buildPutPattern,
   decodeSeqFile,
   decodeSyxPatterns,
   emptyPattern,
@@ -31,11 +32,12 @@ import {
   exportPatternToMidi,
   gpFromSlotId,
   importPatternFromMidi,
+  parsePatternSysEx,
   sanitizePattern,
   slotIdFromGP,
 } from "./sysex_codec.js";
 import { WebBackupVault, diffBanks, sanitizeBank } from "./web_vault.js";
-import { WebMidiEngine, buildStarterBank } from "./webmidi_engine.js";
+import { TransferError, WebMidiEngine, buildStarterBank } from "./webmidi_engine.js";
 
 export class LocalWebBackend {
   constructor(onEvent) {
@@ -45,6 +47,65 @@ export class LocalWebBackend {
     this.bank = null;
     this.activeSlot = "1A1";
     this.hwSignatures = {};
+    // slot -> signatures of what this app last wrote there. Such content came from the app, so
+    // it needs no backup before the next push overwrites it.
+    this.writtenSignatures = {};
+  }
+
+  /** Make playback follow the bank after an edit (of one slot, or of any slot if omitted). */
+  _syncEngine(slotId = null) {
+    if (slotId === null || slotId === this.activeSlot) this.engine.livePattern = this.bank.patterns[this.activeSlot];
+    this.engine.patternChain = this.engine.patternChain.map((p) => this.bank.patterns[p.slot_id]);
+  }
+
+  /**
+   * Before a push: save what the TD-3 holds in these slots, if the push would destroy it.
+   * Throws (and so prevents the push) if the TD-3 does not answer. Without a MIDI input port
+   * the TD-3 cannot be read at all: the push is allowed, as before, without this backup.
+   */
+  async _backupDeviceSlots(patterns) {
+    if (!this.engine.simulated && !this.engine.inPort) return null;
+    let onDevice;
+    try {
+      onDevice = await this.engine.readSlots(patterns.map((p) => p.slot_id));
+    } catch (err) {
+      throw new Error(/nothing was/i.test(err.message) ? err.message : `Nothing was written. ${err.message}`);
+    }
+    const atRisk = patterns
+      .filter((p) => {
+        const old = onDevice[p.slot_id];
+        return !old.empty && old.signature !== p.signature && !(this.writtenSignatures[p.slot_id] || []).includes(old.signature);
+      })
+      .map((p) => p.slot_id);
+    if (!atRisk.length) return null;
+    const bank = { ...this.bank, patterns: { ...this.bank.patterns } };
+    for (const sid of atRisk) bank.patterns[sid] = onDevice[sid];
+    const shown = atRisk.slice(0, 16).join(", ") + (atRisk.length > 16 ? "..." : "");
+    return await this.vault.createSnapshot(bank, {
+      label: `TD-3 before push (${atRisk.length} slot${atRisk.length > 1 ? "s" : ""})`,
+      kind: "auto_pre_push",
+      notes: `What the TD-3 held in ${shown} just before it was overwritten. Other slots: the app's bank.`,
+    });
+  }
+
+  /** Write patterns to the TD-3 and remember what it now holds, even if it stops part-way. */
+  async _push(patterns) {
+    let written = 0;
+    try {
+      written = await this.engine.pushSlots(patterns);
+    } catch (err) {
+      if (err instanceof TransferError) written = err.written;
+      throw err;
+    } finally {
+      for (const p of patterns.slice(0, written)) {
+        this.hwSignatures[p.slot_id] = p.signature;
+        // The TD-3 format cannot hold every combination (tie + slide), so also remember the
+        // signature the pattern has once read back.
+        const stored = parsePatternSysEx(buildPutPattern(p));
+        this.writtenSignatures[p.slot_id] = [p.signature, stored ? stored.signature : p.signature];
+      }
+    }
+    return written;
   }
 
   async init() {
@@ -61,7 +122,7 @@ export class LocalWebBackend {
           label: "Factory Starter Acid Bank",
           kind: "manual",
           notes: "Initial curated 303 starter bank (Acid House, Acid Techno, Deep, Psy, Electro).",
-        });
+        }).catch(() => {}); // the app must still start (saveWorkingBank already warned)
       }
     }
     this.engine.simBank = sanitizeBank(this.bank);
@@ -78,6 +139,16 @@ export class LocalWebBackend {
     diff.reference_id = latest.id;
     diff.reference_label = latest.label;
     return diff;
+  }
+
+  /** The TD-3 does not store names or patch notes: keep ours when the notes are unchanged. */
+  _keepLocalInfo(oldP, newP) {
+    if (!oldP || oldP.signature !== newP.signature) return;
+    newP.name = oldP.name;
+    newP.genre = oldP.genre;
+    newP.tags = [...oldP.tags];
+    newP.color = oldP.color;
+    newP.patch = { ...oldP.patch };
   }
 
   async handle(path, opts = {}) {
@@ -142,26 +213,26 @@ export class LocalWebBackend {
     if (pullSlotMatch && method === "POST") {
       const sid = pullSlotMatch[1].toUpperCase();
       const pat = await this.engine.pullPattern(sid);
+      this._keepLocalInfo(this.bank.patterns[sid], pat);
       this.bank.patterns[sid] = pat;
       this.hwSignatures[sid] = pat.signature;
       await this.vault.saveWorkingBank(this.bank);
-      if (this.activeSlot === sid) this.engine.livePattern = pat;
+      this._syncEngine(sid);
       return { pattern: pat, hw_signatures: { ...this.hwSignatures }, diff_vs_latest: await this._diffVsLatest() };
     }
 
     if (path === "/api/hardware/pull-all" && method === "POST") {
       const pulled = await this.engine.pullAll64();
-      for (const sid of allSlotIds()) {
-        const oldP = this.bank.patterns[sid];
-        const newP = pulled.patterns[sid];
-        if (oldP && oldP.signature === newP.signature) {
-          newP.name = oldP.name;
-          newP.genre = oldP.genre;
-          newP.tags = [...oldP.tags];
-          newP.color = oldP.color;
-          newP.patch = { ...oldP.patch };
-        }
+      // The pull replaces the whole working bank: keep edits that are in no backup yet.
+      const unsaved = await this._diffVsLatest();
+      if (unsaved === null || unsaved.total_changed) {
+        await this.vault.createSnapshot(this.bank, {
+          label: "Pre-Pull (app bank)",
+          kind: "pre_restore",
+          notes: "Your patterns in the app just before they were replaced by the TD-3's.",
+        });
       }
+      for (const sid of allSlotIds()) this._keepLocalInfo(this.bank.patterns[sid], pulled.patterns[sid]);
       this.bank = pulled;
       for (const sid of allSlotIds()) this.hwSignatures[sid] = pulled.patterns[sid].signature;
       await this.vault.saveWorkingBank(this.bank);
@@ -170,7 +241,7 @@ export class LocalWebBackend {
         kind: "hardware_pull",
         notes: "Full 64-pattern + configuration pull via WebMIDI.",
       });
-      this.engine.livePattern = this.bank.patterns[this.activeSlot];
+      this._syncEngine();
       return {
         bank: this.bank,
         hw_signatures: { ...this.hwSignatures },
@@ -184,6 +255,7 @@ export class LocalWebBackend {
       const ids = Array.isArray(body.slot_ids) && body.slot_ids.length ? body.slot_ids : allSlotIds();
       const pats = ids.map((sid) => this.bank.patterns[sid.toUpperCase()]).filter(Boolean);
       let snapshot = null;
+      const device_snapshot = (body.backup_device ?? body.auto_snapshot !== false) ? await this._backupDeviceSlots(pats) : null;
       if (body.auto_snapshot !== false) {
         snapshot = await this.vault.createSnapshot(this.bank, {
           label: `Pre-Push (${pats.length} slots)`,
@@ -191,13 +263,13 @@ export class LocalWebBackend {
           notes: body.snapshot_note || `Automatic safety snapshot before pushing ${pats.length} slot(s).`,
         });
       }
-      const written = await this.engine.pushSlots(pats);
-      for (const p of pats.slice(0, written)) this.hwSignatures[p.slot_id] = p.signature;
+      const written = await this._push(pats);
       return {
         written,
         total: pats.length,
         hw_signatures: { ...this.hwSignatures },
         snapshot,
+        device_snapshot,
         snapshots: await this.vault.listSnapshots(),
         diff_vs_latest: await this._diffVsLatest(),
       };
@@ -212,13 +284,14 @@ export class LocalWebBackend {
       const slotId = String(body.slot_id || this.activeSlot).toUpperCase();
       const scratchSlot = String(body.scratch_slot || "4B8").toUpperCase();
       const [sg, sp] = gpFromSlotId(scratchSlot);
+      const scratchPat = sanitizePattern(this.bank.patterns[slotId], sg, sp);
+      await this._backupDeviceSlots([scratchPat]);
       await this.vault.createSnapshot(this.bank, {
         label: `Pre-Scratch (${scratchSlot})`,
         kind: "auto_pre_push",
         notes: `Auto-backup before auditioning ${slotId} on hardware scratch slot ${scratchSlot}.`,
       });
-      const scratchPat = sanitizePattern(this.bank.patterns[slotId], sg, sp);
-      await this.engine.pushPattern(scratchPat);
+      await this._push([scratchPat]);
       this.engine.outputMode = "hw_scratch";
       this.engine.sendMidiClock = true;
       this.engine.livePattern = scratchPat;
@@ -255,8 +328,17 @@ export class LocalWebBackend {
       const saved = sanitizePattern(body, g, p);
       this.bank.patterns[sid] = saved;
       await this.vault.saveWorkingBank(this.bank);
-      if (this.activeSlot === sid) this.engine.livePattern = saved;
+      this._syncEngine(sid);
       return { pattern: saved, warnings: [], diff_vs_latest: await this._diffVsLatest() };
+    }
+
+    // Put several patterns back at once (undo of a copy, erase, import or arc)
+    if (path === "/api/bank/slots" && method === "PUT") {
+      const restored = (body.patterns || []).map((raw) => sanitizePattern(raw, ...gpFromSlotId(String(raw.slot_id))));
+      for (const pat of restored) this.bank.patterns[pat.slot_id] = pat;
+      await this.vault.saveWorkingBank(this.bank);
+      this._syncEngine();
+      return { bank: this.bank, diff_vs_latest: await this._diffVsLatest() };
     }
 
     if (path === "/api/bank/copy" && method === "POST") {
@@ -269,7 +351,7 @@ export class LocalWebBackend {
       this.bank.patterns[dst] = srcCopy;
       if (body.swap) this.bank.patterns[src] = dstCopy;
       await this.vault.saveWorkingBank(this.bank);
-      this.engine.livePattern = this.bank.patterns[this.activeSlot];
+      this._syncEngine();
       return { bank: this.bank, diff_vs_latest: await this._diffVsLatest() };
     }
 
@@ -281,7 +363,7 @@ export class LocalWebBackend {
         } catch {}
       }
       await this.vault.saveWorkingBank(this.bank);
-      this.engine.livePattern = this.bank.patterns[this.activeSlot];
+      this._syncEngine();
       return { bank: this.bank, diff_vs_latest: await this._diffVsLatest() };
     }
 
@@ -330,7 +412,7 @@ export class LocalWebBackend {
       if (body.commit !== false) {
         this.bank.patterns[sid] = pat;
         await this.vault.saveWorkingBank(this.bank);
-        if (this.activeSlot === sid) this.engine.livePattern = pat;
+        this._syncEngine(sid);
       }
       return {
         pattern: pat,
@@ -343,7 +425,7 @@ export class LocalWebBackend {
       const pats = generateVariationArc(body);
       for (const p of pats) this.bank.patterns[p.slot_id] = p;
       await this.vault.saveWorkingBank(this.bank);
-      this.engine.livePattern = this.bank.patterns[this.activeSlot];
+      this._syncEngine();
       return { patterns: pats, bank: this.bank, diff_vs_latest: await this._diffVsLatest() };
     }
 
@@ -364,7 +446,7 @@ export class LocalWebBackend {
 
       this.bank.patterns[sid] = res;
       await this.vault.saveWorkingBank(this.bank);
-      if (this.activeSlot === sid) this.engine.livePattern = res;
+      this._syncEngine(sid);
       return { pattern: res, diff_vs_latest: await this._diffVsLatest() };
     }
 
@@ -424,14 +506,23 @@ export class LocalWebBackend {
         }
       }
       await this.vault.saveWorkingBank(this.bank);
-      this.engine.livePattern = this.bank.patterns[this.activeSlot];
+      this._syncEngine();
       let pushed = 0;
+      let push_error = ""; // The app's bank is restored either way, so the reply must carry it
       if (body.push_to_hardware && restoredIds.length) {
-        pushed = await this.engine.pushSlots(restoredIds.map((s) => this.bank.patterns[s]));
+        const pats = restoredIds.map((s) => this.bank.patterns[s]);
+        try {
+          await this._backupDeviceSlots(pats);
+          pushed = await this._push(pats);
+        } catch (err) {
+          push_error = err.message;
+        }
       }
       return {
         restored_count: restoredIds.length,
         pushed_to_hardware: pushed,
+        push_error,
+        hw_signatures: { ...this.hwSignatures },
         bank: this.bank,
         snapshots: await this.vault.listSnapshots(),
         diff_vs_latest: await this._diffVsLatest(),
@@ -459,7 +550,7 @@ export class LocalWebBackend {
     });
     this.bank = parsed.bank;
     await this.vault.saveWorkingBank(this.bank);
-    this.engine.livePattern = this.bank.patterns[this.activeSlot];
+    this._syncEngine();
     return {
       snapshot,
       bank: this.bank,
@@ -470,6 +561,7 @@ export class LocalWebBackend {
 
   async importPatternFiles(fileList, targetSlot = null) {
     const imported = [];
+    const before = sanitizeBank(this.bank);
     const ids = allSlotIds();
     const pickSlot = (pref) => {
       if (pref && !imported.includes(pref.toUpperCase())) return pref.toUpperCase();
@@ -522,9 +614,20 @@ export class LocalWebBackend {
 
     if (imported.length === 0) throw new Error(`Nothing imported. ${errors.join("; ")}`);
 
+    await this.vault.createSnapshot(before, {
+      label: `Pre-Import Backup (${imported.length} slot${imported.length > 1 ? "s" : ""})`,
+      kind: "pre_restore",
+      notes: `Your patterns just before importing ${Array.from(fileList, (f) => f.name).join(", ").slice(0, 300)}`,
+    });
     await this.vault.saveWorkingBank(this.bank);
-    this.engine.livePattern = this.bank.patterns[this.activeSlot];
-    return { imported_slots: imported, errors, bank: this.bank, diff_vs_latest: await this._diffVsLatest() };
+    this._syncEngine();
+    return {
+      imported_slots: imported,
+      errors,
+      bank: this.bank,
+      snapshots: await this.vault.listSnapshots(),
+      diff_vs_latest: await this._diffVsLatest(),
+    };
   }
 
   async triggerDownload(kind, params = {}) {

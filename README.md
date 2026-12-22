@@ -4,7 +4,7 @@ An editor, librarian and backup tool for the **Behringer TD-3** and **TD-3-MO** 
 
 - **SEQUENCER** — edit a pattern in a piano roll and a 16-step grid, generate acid lines in 12 styles, reshape them (shift, transpose, reverse, mutate...), and listen through a built-in software 303 or the TD-3 itself.
 - **BANK 64** — see all 64 pattern slots at once, rearrange them, and read/write them from/to the TD-3 over USB.
-- **VAULT** — every read, write and import is backed up automatically; compare any backup with your current patterns and restore all or part of it.
+- **VAULT** — a backup is saved automatically before patterns are replaced (pull, push, import, restore); compare any backup with your current patterns and restore all or part of it.
 
 It also works **without a TD-3** (built-in simulator), so you can try everything first.
 
@@ -52,7 +52,7 @@ Server options (`python -m acid303.server --help`):
 
 - Press **`?`** (or the **?** button in the top bar) for a one-page guide and the keyboard shortcuts.
 - **Hover any button, slider or menu** to see what it does.
-- **Nothing is written to the TD-3** unless you press a **PUSH / WRITE** button, click the **CLK** pill, or turn **AUTO-WRITE** on. A backup is saved in the Vault before every push.
+- **Nothing is written to the TD-3** unless you press a **PUSH / WRITE** button, click the **CLK** pill, or turn **AUTO-WRITE** on. Before a PUSH or WRITE, the app reads what the TD-3 holds in those slots and saves it in the Vault if it would be lost (AUTO-WRITE skips this).
 
 ---
 
@@ -62,7 +62,7 @@ Server options (`python -m acid303.server --help`):
 - Complete 64-slot hardware map organized into **Groups 1–4 × Section A / B × Patterns 1–8** (`1A1`–`4B8`).
 - Every pattern cell renders an SVG sparkline showing **pitch contour**, **yellow Accents (`#FFE600`)**, **cyan Slide arcs (`#00E5FF`)**, step length (`16` / `12T`), and a **diff dot** when modified since your latest backup.
 - **Drag & Drop**: Drag any slot onto another slot to **Copy** (hold `Shift` while dropping to **Swap**). Drop `.seq`, `.syx`, or `.mid` files straight onto the grid to batch-import.
-- **Safe Hardware Sync**: Pull all 64 patterns + config (`↓ PULL ALL 64`) or Push selected / group / all 64 slots (`↑ PUSH`). Every Push automatically creates a safety snapshot in the Vault before writing flash memory.
+- **Safe Hardware Sync**: Pull all 64 patterns + config (`↓ PULL ALL 64`) or Push selected / group / all 64 slots (`↑ PUSH`). Every Push first saves your bank and the TD-3's own patterns it would overwrite; if the TD-3 does not answer, nothing is written. A cancelled Pull changes nothing. Copy, erase, import and `FILL 8×` can be undone with the **UNDO** button of their message.
 
 ### 2. Tactile Step Sequencer & Live Playback (`SEQUENCER`)
 - Interactive **Piano Roll** (click-and-drag to paint notes, right-click for Rest) + **16-Step Matrix** (Note `C1–C4`, 3-state `NOTE / TIE / REST`, `ACC`, `SLD`, and step `🔒 LOCK`).
@@ -95,10 +95,10 @@ Server options (`python -m acid303.server --help`):
 | `Space` | Play / Stop |
 | `G` | Generate Acid Pattern (honors locked steps) |
 | `A` | Toggle A/B Compare (Original vs Working Edit) |
-| `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
-| `[` / `]` | Shift pattern Left / Right |
+| `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (`Ctrl + Shift + Z` also redoes) |
+| `←` / `→` (or `[` / `]`) | Shift pattern Left / Right |
 | `↑` / `↓` | Transpose ±1 semitone (`Shift + ↑/↓` = ±1 octave) |
-| `1` – `8` | Select Pattern 1–8 in current Group & Section |
+| `1` – `8` | Select Pattern 1–8 in current Group & Section (no Shift needed on AZERTY) |
 | `?` | Quick guide & shortcuts |
 | `Esc` | Close a dialog |
 
@@ -124,6 +124,8 @@ All SysEx transfers run over **USB MIDI** using header `F0 00 20 32 00 01 0A ...
 - **USB MIDI access is exclusive on Windows**: close SynthTribe, your DAW or any browser tab using the TD-3 before connecting.
 - The **web edition** needs a browser with WebMIDI + SysEx (Chrome, Edge, Opera) for hardware access; other browsers can only use the simulator.
 - The desktop launcher (`SMILEY-303.bat`) is Windows-only. On macOS / Linux, run `python -m acid303.server` and open `http://127.0.0.1:3030`; this is untested.
+- **Without a MIDI input port** (output only), the app cannot read the TD-3, so a push cannot save what it overwrites.
+- The app checks that every message was sent, but does not read patterns back after writing them.
 - Always keep a backup (`.303bak`) before large pushes to the hardware.
 
 ## Project Layout
@@ -132,7 +134,7 @@ All SysEx transfers run over **USB MIDI** using header `F0 00 20 32 00 01 0A ...
 |---|---|
 | `acid303/` | Desktop server (Python): FastAPI app (`server.py`), USB MIDI engine + simulator (`midi_engine.py`), SysEx / `.seq` / `.syx` / `.mid` codecs (`sysex.py`), pattern generator (`generator.py`), SQLite backup vault (`vault.py`), data model (`models.py`). |
 | `frontend/` | Desktop user interface (HTML/CSS/JS served by the server). |
-| `web/` | Standalone web edition: same interface, plus JavaScript ports of the MIDI engine, codecs, generator and vault (`local_backend.js`, `webmidi_engine.js`, `sysex_codec.js`, `acid_gen.js`, `web_vault.js`). |
+| `web/` | Standalone web edition: same interface, plus JavaScript ports of the MIDI engine, codecs, generator and vault (`local_backend.js`, `webmidi_engine.js`, `sysex_codec.js`, `acid_gen.js`, `web_vault.js`, `clock_worker.js`). |
 | `frontend/js/help_text.js` | Tooltip text for every control, quick guide and shortcuts (shared by both editions). |
 | `scripts/sync_web.py` | Copies the UI files shared by both editions from `frontend/` to `web/`. |
 | `tests/` | Python tests (`pytest`) and web-module tests (`node tests/test_web_modules.mjs`). |

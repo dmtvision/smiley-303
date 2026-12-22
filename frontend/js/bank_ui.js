@@ -191,16 +191,18 @@ export class BankExplorerView {
         true
       );
       if (!ok) return;
+      await this.app.flushEdits();
+      const undo = this.app.rememberSlots(ids);
       const res = await this.app.api("/api/bank/clear", {
         method: "POST",
-        body: JSON.stringify({ slot_ids: Array.from(this.selectedSlots) }),
+        body: JSON.stringify({ slot_ids: ids }),
       });
       if (res && res.bank) {
         this.app.state.bank = res.bank;
         this.app.state.diffVsLatest = res.diff_vs_latest;
         this.selectedSlots.clear();
         this.app.renderAll();
-        this.app.toast("Erased the selected slots.");
+        this.app.toast(`Erased ${ids.length} slot(s).`, false, undo);
       }
     });
 
@@ -281,6 +283,8 @@ export class BankExplorerView {
         const src = this.dragSourceSlot;
         this.dragSourceSlot = null;
         const swap = Boolean(e.shiftKey);
+        await this.app.flushEdits();
+        const undo = this.app.rememberSlots([src, sid]);
         const res = await this.app.api("/api/bank/copy", {
           method: "POST",
           body: JSON.stringify({ src, dst: sid, swap }),
@@ -289,7 +293,7 @@ export class BankExplorerView {
           this.app.state.bank = res.bank;
           this.app.state.diffVsLatest = res.diff_vs_latest;
           this.app.renderAll();
-          this.app.toast(swap ? `Swapped ${src} ↔ ${sid}` : `Copied ${src} → ${sid}`);
+          this.app.toast(swap ? `Swapped ${src} ↔ ${sid}` : `Copied ${src} → ${sid}`, false, undo);
         }
       });
     });

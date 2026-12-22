@@ -21,7 +21,7 @@ export const HELP_TEXT = {
   "#select-drums": "Built-in 909 drum loop played along with the pattern (software only, never sent to the TD-3).",
   "#drum-vol": "Volume of the built-in 909 drum loop.",
   "#btn-quick-backup": "Save a snapshot of all 64 patterns to the Vault now. The number shows how many slots changed since the last backup.",
-  "#btn-cancel-transfer": "Stop the transfer that is running. Slots already written stay written.",
+  "#btn-cancel-transfer": "Stop the transfer that is running. A cancelled pull changes nothing; with a push, slots already written stay written.",
   "#btn-dismiss-banner": "Hide this message.",
   "#btn-help": "Quick guide and keyboard shortcuts (?).",
   "#link-github": "Source code, documentation and bug reports on GitHub (opens a new tab).",
@@ -29,7 +29,7 @@ export const HELP_TEXT = {
   // ---- Sequencer: slot selection & pattern header -----------------------------
   ".qs-btn[data-g]": "Group (1-4) of the slot being edited.",
   ".qs-btn[data-sec]": "Section A or B of the slot being edited.",
-  ".qs-btn[data-num]": "Pattern number (1-8) in the current group and section. Keyboard: 1-8.",
+  ".qs-btn[data-num]": "Pattern number (1-8) in the current group and section. Keyboard: 1-8 (no Shift needed on AZERTY).",
   "#seq-pat-name": "Name of this pattern (stored in the app and in backups; the TD-3 itself has no pattern names).",
   "#seq-len-select": "Pattern length in steps (1-16).",
   "#seq-export-select": "Download this pattern as a file: .seq (Behringer SynthTribe), .syx (raw SysEx) or .mid (standard MIDI file).",
@@ -87,10 +87,10 @@ export const HELP_TEXT = {
   "#bank-group-seg [data-gf]": "Show all 64 slots or only one group.",
   "#bank-pill-seg [data-pf]": "Show only some slots: used, modified since the last backup, with accents, or in triplet mode.",
   "#bank-search": "Show only slots whose ID, name or genre contains this text.",
-  "#btn-bank-push-sel": "Write the selected slots to the TD-3 (Ctrl/Shift+click cards to select). A backup is made first.",
+  "#btn-bank-push-sel": "Write the selected slots to the TD-3 (Ctrl/Shift+click cards to select). What the TD-3 held there is backed up first.",
   "#btn-bank-export-syx": "Download all 64 patterns as one .syx file.",
   "#btn-bank-clear-sel": "Erase the patterns in the selected slots (in the app only; nothing is written to the TD-3).",
-  "[data-push-group]": "Write the 16 slots of this group to the TD-3. A backup is made first.",
+  "[data-push-group]": "Write the 16 slots of this group to the TD-3. What it held there is backed up first.",
   ".slot-card": "Click: edit this slot · Ctrl/Shift+click: select · Double-click: open in Sequencer · Drag onto another slot: copy (hold Shift: swap).",
 
   // ---- Vault -----------------------------------------------------------------------
@@ -163,7 +163,7 @@ export const QUICK_GUIDE = [
   ["BANK 64", "All 64 slots of the TD-3. Pull them from the machine, rearrange them, then push them back."],
   ["VAULT", "Every pull, push and import is backed up automatically. Pick an old backup to compare, listen and restore."],
   ["Device pill (top left)", "Connect to the TD-3 over USB or use the simulator; machine settings and MIDI monitor."],
-  ["Safety", "Nothing is written to the TD-3 unless you press a PUSH / WRITE button (or turn AUTO-WRITE on). A backup is saved before every push."],
+  ["Safety", "Nothing is written to the TD-3 unless you press a PUSH / WRITE button (or turn AUTO-WRITE on). What the TD-3 held in the slots is read and saved to the VAULT before a PUSH or WRITE (not on each AUTO-WRITE)."],
   ["Source code", "https://github.com/dmtvision/smiley-303 (documentation, updates, bug reports)."],
 ];
 
@@ -171,8 +171,8 @@ export const SHORTCUTS = [
   ["Space", "Play / Stop"],
   ["G", "Generate a new acid line (locked steps are kept)"],
   ["A", "A/B compare: original vs. your edit"],
-  ["Ctrl+Z / Ctrl+Y", "Undo / Redo"],
-  ["[ / ]", "Shift the pattern one step left / right"],
+  ["Ctrl+Z / Ctrl+Y", "Undo / Redo (Ctrl+Shift+Z also redoes)"],
+  ["← / →", "Shift the pattern one step left / right"],
   ["↑ / ↓", "Transpose ±1 semitone (Shift: ±1 octave)"],
   ["1 - 8", "Select pattern 1-8 in the current group and section"],
   ["?", "Show this guide"],

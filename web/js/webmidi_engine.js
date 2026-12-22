@@ -77,6 +77,50 @@ export function buildStarterBank() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** A transfer to the TD-3 stopped part-way. `written` = slots written before it stopped. */
+export class TransferError extends Error {
+  constructor(message, written = 0) {
+    super(message);
+    this.written = written;
+  }
+}
+
+/** Repeating timer that keeps its pace while the tab is hidden (see clock_worker.js). */
+class SteadyTimer {
+  constructor(onTick) {
+    this.onTick = onTick;
+    this._interval = null;
+    this._worker = null;
+  }
+
+  start(ms) {
+    this.stop();
+    if (this._worker === null && typeof Worker !== "undefined") {
+      try {
+        this._worker = new Worker(new URL("./clock_worker.js", import.meta.url));
+        this._worker.onmessage = () => this.onTick();
+        this._worker.onerror = () => {
+          // Worker refused (old browser, file://...): use a normal timer instead.
+          this._worker = false;
+          if (this._ms) this._interval = setInterval(() => this.onTick(), this._ms);
+        };
+      } catch {
+        this._worker = false;
+      }
+    }
+    this._ms = ms;
+    if (this._worker) this._worker.postMessage(ms);
+    else this._interval = setInterval(() => this.onTick(), ms);
+  }
+
+  stop() {
+    this._ms = 0;
+    if (this._worker) this._worker.postMessage(0);
+    clearInterval(this._interval);
+    this._interval = null;
+  }
+}
+
 export class WebMidiEngine {
   constructor(onEvent) {
     this.onEvent = onEvent || (() => {});
@@ -113,7 +157,7 @@ export class WebMidiEngine {
     this._soundingNote = null;
     // Notes we sent (or scheduled) a Note On for and not yet a Note Off. See _send / _flushNotes.
     this._heldNotes = new Set();
-    this._timer = null;
+    this._timer = new SteadyTimer(() => this._schedulerTick());
     this._nextStepTime = 0;
     this._stepCounter = 0;
 
@@ -127,6 +171,8 @@ export class WebMidiEngine {
 
     this.transferActive = false;
     this._cancelTransfer = false;
+    this._unplugged = null; // Port names to reopen when the TD-3 is plugged back in
+    this._replugTimer = null;
   }
 
   _log(dir, kind, summary, hex = "") {
@@ -148,6 +194,7 @@ export class WebMidiEngine {
     try {
       if (!this.midiAccess) {
         this.midiAccess = await navigator.requestMIDIAccess({ sysex: true });
+        this.midiAccess.onstatechange = (ev) => this._onPortChange(ev.port);
       }
       const inputs = Array.from(this.midiAccess.inputs.values()).map((p) => p.name);
       const outputs = Array.from(this.midiAccess.outputs.values()).map((p) => p.name);
@@ -166,6 +213,34 @@ export class WebMidiEngine {
         detected_td3: null,
         error: `WebMIDI SysEx permission denied or unavailable (${err.message}).`,
       };
+    }
+  }
+
+  /** The TD-3 was unplugged (show it at once) or plugged back in (reconnect by itself). */
+  _onPortChange(port) {
+    if (!port || port.type !== "output") return;
+    if (port.state === "disconnected" && this.outPort && port.id === this.outPort.id) {
+      this._unplugged = { in_port: this.inPortName || null, out_port: this.outPortName, device_model: this.deviceModel };
+      this.cancelTransfer();
+      this.stop();
+      if (this.inPort) this.inPort.onmidimessage = null;
+      this.inPort = null;
+      this.outPort = null;
+      this._heldNotes.clear();
+      this.connected = false;
+      this.lastError = "The TD-3 was unplugged.";
+      this._log("SYS", "ERROR", this.lastError);
+      this.onEvent({ type: "status", status: this.getStatus() });
+      this.onEvent({ type: "notice", message: "TD-3 unplugged. Plug it back in and the app reconnects by itself.", error: true });
+    } else if (port.state === "connected" && this._unplugged && port.name === this._unplugged.out_port) {
+      // Wait a moment: the matching input port shows up separately.
+      clearTimeout(this._replugTimer);
+      this._replugTimer = setTimeout(async () => {
+        const want = this._unplugged;
+        if (!want) return;
+        const st = await this.connect(want);
+        if (st.connected) this.onEvent({ type: "notice", message: `${st.device_model} reconnected.` });
+      }, 700);
     }
   }
 
@@ -195,6 +270,7 @@ export class WebMidiEngine {
 
   async connect({ in_port = null, out_port = null, simulate = false, device_model = null } = {}) {
     this.stop();
+    this._unplugged = null;
     if (this.inPort) this.inPort.onmidimessage = null;
     this.inPort = null;
     this.outPort = null;
@@ -278,23 +354,26 @@ export class WebMidiEngine {
     }
   }
 
+  /** Send one message. Returns false if it could not be sent (no port, TD-3 unplugged...). */
   _send(bytes, timestamp = undefined) {
-    if (this.simulated || !this.outPort) return;
+    if (this.simulated) return true;
+    if (!this.outPort || this.outPort.state === "disconnected") return false;
     try {
       this.outPort.send(bytes, timestamp);
     } catch (err) {
       this.lastError = `WebMIDI send error: ${err.message}`;
-      return;
+      return false;
     }
     const kind = bytes[0] & 0xf0;
     if (kind === 0x90 && bytes[2] > 0) this._heldNotes.add(bytes[1]);
     else if (kind === 0x80 || kind === 0x90) this._heldNotes.delete(bytes[1]);
+    return true;
   }
 
   _sendSysEx(bytes, summary) {
     const hex = Array.from(bytes.slice(0, 20)).map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
     this._log("TX", "SYSEX", summary, hex);
-    this._send(bytes);
+    return this._send(bytes);
   }
 
   _waitSysEx(predicate, timeoutMs = 550) {
@@ -415,7 +494,11 @@ export class WebMidiEngine {
       return;
     }
     this._flushNotes();
-    this._sendSysEx(buildPutPattern(clean, this.modelId), `Push ${clean.slot_id}`);
+    if (!this._sendSysEx(buildPutPattern(clean, this.modelId), `Push ${clean.slot_id}`)) {
+      throw new TransferError(
+        `Could not write ${clean.slot_id}: the TD-3 is not reachable (unplugged or port closed). Check the USB cable, then reconnect from the device pill.`
+      );
+    }
     await sleep(Math.max(30, this.sysexPacingMs));
   }
 
@@ -428,7 +511,7 @@ export class WebMidiEngine {
     try {
       const cfg = await this.readConfig();
       for (let i = 0; i < slots.length; i++) {
-        if (this._cancelTransfer) break;
+        if (this._cancelTransfer) throw new Error(`Pull cancelled after ${i} of ${slots.length} slots. Your patterns were not changed.`);
         const sid = slots[i];
         patterns[sid] = await this.pullPattern(sid);
         this.onEvent({ type: "transfer", op: "pull", done: i + 1, total: slots.length, slot_id: sid });
@@ -441,6 +524,25 @@ export class WebMidiEngine {
     }
   }
 
+  /** Read some slots from the TD-3, e.g. to back up what a push is about to overwrite. */
+  async readSlots(slotIds) {
+    this.stop();
+    this._cancelTransfer = false;
+    this.transferActive = true;
+    const out = {};
+    try {
+      for (let i = 0; i < slotIds.length; i++) {
+        if (this._cancelTransfer) throw new Error("Cancelled before writing: nothing was changed on the TD-3.");
+        out[slotIds[i]] = await this.pullPattern(slotIds[i]);
+        this.onEvent({ type: "transfer", op: "backup", done: i + 1, total: slotIds.length, slot_id: slotIds[i] });
+      }
+      return out;
+    } finally {
+      this.transferActive = false;
+      this.onEvent({ type: "transfer_done", op: "backup", cancelled: this._cancelTransfer });
+    }
+  }
+
   async pushSlots(patterns) {
     this.stop();
     this._cancelTransfer = false;
@@ -449,7 +551,11 @@ export class WebMidiEngine {
     try {
       for (let i = 0; i < patterns.length; i++) {
         if (this._cancelTransfer) break;
-        await this.pushPattern(patterns[i]);
+        try {
+          await this.pushPattern(patterns[i]);
+        } catch (err) {
+          throw new TransferError(`${err.message} ${written} of ${patterns.length} slot(s) were written before that.`, written);
+        }
         written++;
         this.onEvent({ type: "transfer", op: "push", done: i + 1, total: patterns.length, slot_id: patterns[i].slot_id });
         if (this.simulated) await sleep(8);
@@ -484,7 +590,7 @@ export class WebMidiEngine {
       this._send([0xfa]);
       this._log("TX", "CLOCK", "MIDI Start (0xFA)");
     }
-    this._timer = setInterval(() => this._schedulerTick(), 10);
+    this._timer.start(10);
     this.onEvent({ type: "transport", playing: true, bpm: this.bpm });
   }
 
@@ -492,10 +598,7 @@ export class WebMidiEngine {
     const was = this.playing;
     this.playing = false;
     this.currentStep = -1;
-    if (this._timer) {
-      clearInterval(this._timer);
-      this._timer = null;
-    }
+    this._timer.stop();
     if (was && this.sendMidiClock) {
       this._send([0xfc]);
       this._log("TX", "CLOCK", "MIDI Stop (0xFC)");
@@ -507,6 +610,9 @@ export class WebMidiEngine {
   _schedulerTick() {
     if (!this.playing) return;
     const now = performance.now();
+    // After a long pause (computer asleep, page frozen), go on from now instead of
+    // firing all the missed steps at once.
+    if (this._nextStepTime < now - 150) this._nextStepTime = now;
     while (this._nextStepTime <= now + 18) {
       const pat = this.patternChain.length ? this.patternChain[this.chainIndex % this.patternChain.length] : this.livePattern;
       const stepIdx = this._stepCounter % pat.length;

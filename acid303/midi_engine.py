@@ -120,6 +120,18 @@ def build_starter_bank() -> Bank64:
     return bank
 
 
+class TransferError(RuntimeError):
+    """A transfer to the TD-3 stopped part-way. `written` = slots written before it stopped."""
+
+    def __init__(self, message: str, written: int = 0) -> None:
+        super().__init__(message)
+        self.written = written
+
+
+class TransferCancelled(RuntimeError):
+    """The user cancelled a read: whatever was read so far must not replace anything."""
+
+
 class MidiEngine:
     """Thread-safe hardware/simulator MIDI + SysEx + Live Sequencer controller."""
 
@@ -393,27 +405,30 @@ class MidiEngine:
                 "channel": msg.channel,
             })
 
-    def _send_raw_msg(self, msg: mido.Message) -> None:
+    def _send_raw_msg(self, msg: mido.Message) -> bool:
+        """Send one message. Returns False if it could not be sent (no port, TD-3 unplugged...)."""
         if self.simulated:
-            return
+            return True
         port = self._out_port
-        if port is not None:
-            try:
-                port.send(msg)
-            except Exception as exc:
-                self.last_error = f"MIDI send error: {exc}"
-                return
-            if msg.type == "note_on" and msg.velocity > 0:
-                self._held_notes.add(msg.note)
-            elif msg.type in ("note_on", "note_off"):
-                self._held_notes.discard(msg.note)
+        if port is None:
+            return False
+        try:
+            port.send(msg)
+        except Exception as exc:
+            self.last_error = f"MIDI send error: {exc}"
+            return False
+        if msg.type == "note_on" and msg.velocity > 0:
+            self._held_notes.add(msg.note)
+        elif msg.type in ("note_on", "note_off"):
+            self._held_notes.discard(msg.note)
+        return True
 
-    def _send_sysex(self, payload: Sequence[int], summary: str = "") -> None:
+    def _send_sysex(self, payload: Sequence[int], summary: str = "") -> bool:
         hex_str = " ".join(f"{b:02X}" for b in payload[:20])
         self._log_midi("TX", "SYSEX", summary or f"SysEx ({len(payload)}B)", hex_str)
         if self.simulated:
-            return
-        self._send_raw_msg(mido.Message("sysex", data=list(payload)))
+            return True
+        return self._send_raw_msg(mido.Message("sysex", data=list(payload)))
 
     def _drain_sysex_rx(self) -> None:
         while True:
@@ -590,7 +605,11 @@ class MidiEngine:
         with self._sysex_io_lock:
             self._flush_all_notes()
             payload = build_put_pattern(pat, model_id=self.model_id)
-            self._send_sysex(payload, f"Push {pat.slot_id}")
+            if not self._send_sysex(payload, f"Push {pat.slot_id}"):
+                raise TransferError(
+                    f"Could not write {pat.slot_id}: the TD-3 is not reachable (unplugged or port closed). "
+                    "Check the USB cable, then reconnect from the device pill."
+                )
             time.sleep(max(0.03, self.sysex_pacing_ms / 1000.0))
 
     def pull_all_64(self, progress_cb: Optional[Callable[[int, int, str], None]] = None) -> Bank64:
@@ -604,7 +623,7 @@ class MidiEngine:
             bank.config = self.read_config()
             for idx, sid in enumerate(slots):
                 if self._transfer_cancel.is_set():
-                    break
+                    raise TransferCancelled(f"Pull cancelled after {idx} of {len(slots)} slots.")
                 pat = self.pull_pattern(sid)
                 bank.set(sid, pat)
                 if progress_cb:
@@ -616,6 +635,23 @@ class MidiEngine:
         finally:
             self._transfer_active = False
             self._emit({"type": "transfer_done", "op": "pull", "cancelled": self._transfer_cancel.is_set()})
+
+    def read_slots(self, slot_ids: Sequence[str]) -> Dict[str, Pattern]:
+        """Read some slots from the TD-3, e.g. to back up what a push is about to overwrite."""
+        self.stop_playback()
+        self._transfer_cancel.clear()
+        self._transfer_active = True
+        out: Dict[str, Pattern] = {}
+        try:
+            for idx, sid in enumerate(slot_ids):
+                if self._transfer_cancel.is_set():
+                    raise TransferCancelled("Cancelled before writing: nothing was changed on the TD-3.")
+                out[sid] = self.pull_pattern(sid)
+                self._emit({"type": "transfer", "op": "backup", "done": idx + 1, "total": len(slot_ids), "slot_id": sid})
+            return out
+        finally:
+            self._transfer_active = False
+            self._emit({"type": "transfer_done", "op": "backup", "cancelled": self._transfer_cancel.is_set()})
 
     def push_slots(
         self,
@@ -632,7 +668,10 @@ class MidiEngine:
             for idx, pat in enumerate(patterns):
                 if self._transfer_cancel.is_set():
                     break
-                self.push_pattern(pat)
+                try:
+                    self.push_pattern(pat)
+                except TransferError as exc:
+                    raise TransferError(f"{exc} {written} of {total} slot(s) were written before that.", written) from exc
                 written += 1
                 if progress_cb:
                     progress_cb(idx + 1, total, pat.slot_id)
@@ -654,6 +693,11 @@ class MidiEngine:
     def set_live_pattern(self, pattern: Pattern) -> None:
         with self._lock:
             self._live_pattern = pattern.clone()
+
+    def refresh_chain(self, bank: Bank64) -> None:
+        """Take over edits made to patterns that are already queued in the live chain."""
+        with self._lock:
+            self._pattern_chain = [bank.get(p.slot_id).clone() for p in self._pattern_chain]
 
     def set_pattern_chain(self, patterns: Sequence[Pattern]) -> None:
         with self._lock:

@@ -25,7 +25,9 @@ import {
   importPatternFromMidi,
   parsePatternSysEx,
   sanitizePattern,
+  allSlotIds,
 } from "../web/js/sysex_codec.js";
+import { LocalWebBackend } from "../web/js/local_backend.js";
 import { WebBackupVault, diffBanks } from "../web/js/web_vault.js";
 import { WebMidiEngine, buildStarterBank } from "../web/js/webmidi_engine.js";
 import { HELP_TEXT, SHORTCUTS } from "../web/js/help_text.js";
@@ -110,7 +112,7 @@ assert.equal(({}).polluted, undefined, "Prototype must not be polluted!");
 assert.equal(diffBanks(bank, imported.bank).total_changed, 0);
 
 // Every "#id" tooltip in help_text.js must point at a control that exists in the UI templates.
-const uiSource = ["web/index.html", ...readdirSync("web/js").map((f) => `web/js/${f}`)]
+const uiSource = ["web/index.html", ...readdirSync("web/js").filter((f) => f.endsWith(".js")).map((f) => `web/js/${f}`)]
   .map((f) => readFileSync(new URL(`../${f}`, import.meta.url), "utf8"))
   .join("\n");
 for (const selector of Object.keys(HELP_TEXT)) {
@@ -152,5 +154,63 @@ for (const genre of ["acid_techno", "acid_house", "psytrance_rolling"]) {
     checkBalanced(sent, `${genre} seed ${seed}`);
   }
 }
+
+// Nothing the user made may be lost silently (same rules as tests/test_safety.py).
+const backend = new LocalWebBackend(() => {});
+await backend.init();
+const call = (path, body, method = "POST") => backend.handle(path, { method, body: JSON.stringify(body) });
+const sigs = () => JSON.stringify(allSlotIds().map((s) => backend.bank.patterns[s].signature));
+
+// A cancelled pull changes nothing.
+const sigsBefore = sigs();
+const cancelledPull = backend.handle("/api/hardware/pull-all", { method: "POST" });
+setTimeout(() => backend.engine.cancelTransfer(), 40);
+await assert.rejects(cancelledPull, /not changed/);
+assert.equal(sigs(), sigsBefore);
+
+// A push first saves what the TD-3 held, but not again for content this app wrote itself.
+const deviceRiff = sanitizePattern({ ...testPat }, 0, 0);
+backend.engine.simBank.patterns["1A1"] = deviceRiff;
+let pushRes = await call("/api/hardware/push-slots", { slot_ids: ["1A1"], auto_snapshot: false, backup_device: true });
+const savedDevice = await backend.vault.getSnapshot(pushRes.device_snapshot.id);
+assert.equal(savedDevice.bank.patterns["1A1"].signature, deviceRiff.signature);
+await call("/api/transform", { slot_id: "1A1", op: "transpose", semitones: 1 });
+pushRes = await call("/api/hardware/push-slots", { slot_ids: ["1A1"], auto_snapshot: false, backup_device: true });
+assert.equal(pushRes.device_snapshot, null);
+
+// Edits are heard in a running chain; several slots can be put back at once.
+await call("/api/transport", { chain: ["1A1", "1A2"] });
+const old2 = structuredClone(backend.bank.patterns["1A2"]);
+await call("/api/transform", { slot_id: "1A2", op: "transpose", semitones: 3 });
+assert.equal(backend.engine.patternChain[1].signature, backend.bank.patterns["1A2"].signature);
+await call("/api/bank/slots", { patterns: [old2] }, "PUT");
+assert.equal(backend.bank.patterns["1A2"].signature, old2.signature);
+
+// Unplugging the TD-3: status and push both say so, and it reconnects when plugged back in.
+const unplugEvents = [];
+backend.engine.onEvent = (ev) => unplugEvents.push(ev);
+const tdOut = { id: "o1", name: "TD-3-MO", type: "output", state: "connected", send() {} };
+Object.assign(backend.engine, { simulated: false, connected: true, outPort: tdOut, outPortName: "TD-3-MO", sysexPacingMs: 20 });
+tdOut.send = (bytes) => { if (bytes[0] === 0xf0) tdOut.state = "disconnected"; }; // cable pulled right after the first write
+await assert.rejects(call("/api/hardware/push-slots", { slot_ids: ["1A1", "1A2"] }), /1 of 2 slot/);
+backend.engine._onPortChange(tdOut);
+assert.equal(backend.engine.getStatus().connected, false);
+assert.ok(unplugEvents.some((ev) => ev.type === "notice" && ev.error));
+let reconnectedTo = null;
+backend.engine.connect = async (want) => ((reconnectedTo = want.out_port), { connected: true, device_model: "TD-3-MO" });
+backend.engine._onPortChange({ ...tdOut, id: "o2", state: "connected" });
+await new Promise((r) => setTimeout(r, 800));
+assert.equal(reconnectedTo, "TD-3-MO");
+
+// After a long freeze, playback goes on from now instead of firing every missed step at once.
+const late = new WebMidiEngine(() => {});
+clearInterval(late._lfoTimer);
+clearInterval(backend.engine._lfoTimer);
+let fired = 0;
+late._fireStep = () => fired++;
+late.playing = true;
+late._nextStepTime = performance.now() - 60000;
+late._schedulerTick();
+assert.ok(fired <= 2, `${fired} steps fired at once`);
 
 console.log("ALL WEB MODULE TESTS PASSED!");

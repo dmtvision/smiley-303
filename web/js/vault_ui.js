@@ -113,7 +113,7 @@ export class VaultView {
           </div>
 
           <div class="tip-note">
-            Every Hardware Dump and Pre-Push is automatically archived here so you can roll back to any previous state in 2 clicks.
+            A backup is saved here by itself before patterns are replaced: in the app (pull, import, restore) or on the TD-3 (push). Pick one to compare, listen and restore.
           </div>
 
           <div class="vault-list" id="vault-snap-list">
@@ -294,6 +294,7 @@ export class VaultView {
       );
       if (!ok) return;
       this.stopAudition();
+      await this.app.flushEdits();
       const res = await this.app.api(`/api/vault/restore/${this.detail.id}`, {
         method: "POST",
         body: JSON.stringify(body),
@@ -302,9 +303,15 @@ export class VaultView {
         this.app.state.bank = res.bank;
         this.app.state.snapshots = res.snapshots;
         this.app.state.diffVsLatest = res.diff_vs_latest;
+        if (res.hw_signatures) this.app.state.hwSignatures = res.hw_signatures;
+        this.app.syncTopbar();
         this.pickedSlots.clear();
         this.app.renderAll();
         this.selectSnapshot(this.detail.id);
+        if (res.push_error) {
+          this.app.toast(`Restored ${res.restored_count} slot(s) in the app, but the TD-3 was not fully written. ${res.push_error}`, true);
+          return;
+        }
         this.app.toast(
           `Restored ${res.restored_count} slot(s)` +
             (res.pushed_to_hardware ? ` and pushed ${res.pushed_to_hardware} to TD-3 hardware!` : " into working bank.")

@@ -38,7 +38,7 @@ class Smiley303App {
     this.undoStack = [];
     this.redoStack = [];
     this.tapTimes = [];
-    this._saveDebounce = null;
+    this._pendingSaves = new Map(); // slot -> edit waiting to be saved
     this._autoWriteTimer = null;
     this._cc74Throttle = 0;
 
@@ -160,7 +160,7 @@ class Smiley303App {
     } else if (msg.type === "transfer") {
       const pct = Math.round((msg.done / Math.max(1, msg.total)) * 100);
       this.showBanner(
-        `${msg.op === "pull" ? "PULLING FROM TD-3" : "PUSHING TO TD-3"} · Slot ${msg.slot_id} (${msg.done}/${msg.total})`,
+        `${{ pull: "PULLING FROM TD-3", backup: "SAVING WHAT THE TD-3 HOLDS" }[msg.op] || "PUSHING TO TD-3"} · Slot ${msg.slot_id} (${msg.done}/${msg.total})`,
         { progress: pct, cancelable: true }
       );
     } else if (msg.type === "transfer_done") {
@@ -239,34 +239,61 @@ class Smiley303App {
       this.renderAll();
     }
 
-    // 3. Persist & compute canonical signature in background
-    clearTimeout(this._saveDebounce);
-    this._saveDebounce = setTimeout(async () => {
+    // Persist in the background and get the pattern's canonical signature back.
+    clearTimeout(this._pendingSaves.get(sid)?.timer);
+    const save = async () => {
+      this._pendingSaves.delete(sid);
       const res = await this.api(`/api/bank/slot/${sid}`, {
         method: "PUT",
         body: JSON.stringify(updatedPat),
       });
-      if (res && res.pattern) {
+      // A newer edit may have been made while this one was being saved: keep the newer one.
+      if (res && res.pattern && this.state.bank.patterns[sid] === updatedPat) {
         this.state.bank.patterns[sid] = res.pattern;
         this.state.diffVsLatest = res.diff_vs_latest;
         this.syncTopbar();
-        if (this.currentView === "sequencer") this.seqView.updateSyncBar(res.pattern);
+        if (this.currentView === "sequencer" && this.state.activeSlot === sid) this.seqView.updateSyncBar(res.pattern);
         if (this.currentView === "bank") this.bankView.render();
       }
-    }, 60);
+    };
+    this._pendingSaves.set(sid, { save, timer: setTimeout(save, 60) });
 
-    // 4. Optional AUTO-WRITE directly to TD-3 hardware flash (450ms after last edit)
-    if (this.state.autoWriteHw && !opts.skipAutoWrite) {
-      clearTimeout(this._autoWriteTimer);
-      this._autoWriteTimer = setTimeout(() => {
-        this.writeSingleSlotToHardware(sid, { quiet: true });
-      }, 450);
-    }
+    if (!opts.skipAutoWrite) this.scheduleAutoWrite(sid);
+  }
+
+  /** Save edits that are still waiting for their short delay (before anything that uses the bank). */
+  async flushEdits() {
+    const pending = [...this._pendingSaves.values()];
+    for (const p of pending) clearTimeout(p.timer);
+    await Promise.all(pending.map((p) => p.save()));
+  }
+
+  /** AUTO-WRITE: write the slot to the TD-3 shortly after the last edit. */
+  scheduleAutoWrite(sid) {
+    if (!this.state.autoWriteHw) return;
+    clearTimeout(this._autoWriteTimer);
+    this._autoWriteTimer = setTimeout(() => this.writeSingleSlotToHardware(sid, { quiet: true }), 450);
+  }
+
+  /** Remember some slots before a bank operation. Returns a function that puts them back. */
+  rememberSlots(slotIds) {
+    const saved = JSON.stringify({ patterns: slotIds.map((sid) => this.state.bank.patterns[sid]) });
+    return async () => {
+      const res = await this.api("/api/bank/slots", { method: "PUT", body: saved });
+      if (!res || !res.bank) return;
+      this.state.bank = res.bank;
+      this.state.diffVsLatest = res.diff_vs_latest;
+      this.syncTopbar();
+      this.renderAll();
+      this.toast(`Undone (${slotIds.length} slot${slotIds.length > 1 ? "s" : ""} put back).`);
+    };
   }
 
   async pullSingleSlotFromHardware(slotId) {
+    await this.flushEdits();
     const res = await this.api(`/api/hardware/pull-slot/${slotId}`, { method: "POST" });
     if (res && res.pattern) {
+      if (res.pattern.slot_id === this.state.activeSlot) this.pushUndoSnapshot(); // your edit stays one Ctrl+Z away
       this.state.bank.patterns[res.pattern.slot_id] = res.pattern;
       if (res.hw_signatures) this.state.hwSignatures = res.hw_signatures;
       this.state.diffVsLatest = res.diff_vs_latest;
@@ -277,17 +304,19 @@ class Smiley303App {
   }
 
   async writeSingleSlotToHardware(slotId, opts = {}) {
+    await this.flushEdits();
     const res = await this.api("/api/hardware/push-slots", {
       method: "POST",
-      body: JSON.stringify({ slot_ids: [slotId], auto_snapshot: false }),
+      body: JSON.stringify({ slot_ids: [slotId], auto_snapshot: false, backup_device: !opts.quiet }),
     });
     if (res) {
       if (res.hw_signatures) this.state.hwSignatures = res.hw_signatures;
+      if (res.snapshots) this.state.snapshots = res.snapshots;
       this.state.diffVsLatest = res.diff_vs_latest;
       this.syncTopbar();
       if (this.currentView === "sequencer") this.seqView.updateSyncBar(this.getActivePattern());
       if (!opts.quiet) {
-        this.toast(`Written ${slotId} to ${this.state.status.device_model || "TD-3"} memory!`);
+        this.toast(`Written ${slotId} to ${this.state.status.device_model || "TD-3"} memory!${res.device_snapshot ? " What it held before is in the VAULT." : ""}`);
       }
     }
   }
@@ -392,6 +421,7 @@ class Smiley303App {
       "↓ PULL ALL 64"
     );
     if (!ok) return;
+    await this.flushEdits();
     const res = await this.api("/api/hardware/pull-all", { method: "POST" });
     if (res && res.bank) {
       this.state.bank = res.bank;
@@ -411,11 +441,12 @@ class Smiley303App {
       : `Write ALL 64 pattern slots to your ${this.state.status.device_model || "TD-3"}?`;
     const ok = await this.confirmModal(
       "PUSH TO HARDWARE",
-      `${desc}\n\nSafety: An automatic snapshot will be saved to the Vault before writing.`,
+      `${desc}\n\nSafety: patterns the TD-3 holds in these slots are first read and saved to the Vault.`,
       `↑ PUSH ${count} SLOT${count > 1 ? "S" : ""}`
     );
     if (!ok) return;
 
+    await this.flushEdits();
     const res = await this.api("/api/hardware/push-slots", {
       method: "POST",
       body: JSON.stringify({ slot_ids: slotIds, auto_snapshot: true }),
@@ -426,7 +457,7 @@ class Smiley303App {
       this.state.diffVsLatest = res.diff_vs_latest;
       this.syncTopbar();
       this.renderAll();
-      this.toast(`Pushed ${res.written}/${res.total} slot(s) to hardware (pre-push snapshot saved to Vault).`);
+      this.toast(`Pushed ${res.written}/${res.total} slot(s) to hardware. ${res.device_snapshot ? "What the TD-3 held before is in the VAULT." : "Backup saved in the VAULT."}`);
     }
   }
 
@@ -470,16 +501,19 @@ class Smiley303App {
   }
 
   async uploadPatternFiles(fileList) {
+    await this.flushEdits();
+    const undo = this.rememberSlots(Object.keys(this.state.bank.patterns));
     const fd = new FormData();
     for (const f of fileList) fd.append("files", f);
     if (fileList.length === 1) fd.append("target_slot", this.state.activeSlot);
     const res = await this.api("/api/import/patterns", { method: "POST", body: fd });
     if (res && res.bank) {
       this.state.bank = res.bank;
+      if (res.snapshots) this.state.snapshots = res.snapshots;
       this.state.diffVsLatest = res.diff_vs_latest;
       this.syncTopbar();
       this.renderAll();
-      this.toast(`Imported ${res.imported_slots.length} pattern(s): ${res.imported_slots.slice(0, 6).join(", ")}`);
+      this.toast(`Imported ${res.imported_slots.length} pattern(s): ${res.imported_slots.slice(0, 6).join(", ")}`, false, undo);
       if (res.errors && res.errors.length) this.toast(`Skipped: ${res.errors.join("; ")}`, true);
     }
   }
@@ -603,7 +637,10 @@ class Smiley303App {
     window.addEventListener("keydown", (e) => {
       // While a dialog is open, keys belong to the dialog (Esc closes it, see _openModal).
       if (!document.getElementById("modal-root").classList.contains("hidden")) return;
-      if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+      const el = document.activeElement;
+      // On a slider only the arrow keys belong to the control: Space still plays, G still generates.
+      const onSlider = el?.tagName === "INPUT" && el.type === "range";
+      if (onSlider ? e.key.startsWith("Arrow") : ["INPUT", "TEXTAREA", "SELECT"].includes(el?.tagName)) return;
 
       if (e.key === "?") {
         e.preventDefault();
@@ -616,7 +653,8 @@ class Smiley303App {
         this.togglePlay();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        this.undo();
+        if (e.shiftKey) this.redo();
+        else this.undo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
         this.redo();
@@ -626,10 +664,10 @@ class Smiley303App {
       } else if (e.key.toLowerCase() === "a" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         this.seqView.toggleABCompare();
-      } else if (e.key === "[") {
+      } else if (e.key === "[" || e.key === "ArrowLeft") {
         e.preventDefault();
         this.seqView.runTransform({ op: "shift", delta: -1 });
-      } else if (e.key === "]") {
+      } else if (e.key === "]" || e.key === "ArrowRight") {
         e.preventDefault();
         this.seqView.runTransform({ op: "shift", delta: 1 });
       } else if (e.key === "ArrowUp") {
@@ -638,11 +676,12 @@ class Smiley303App {
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         this.seqView.runTransform({ op: "transpose", semitones: e.shiftKey ? -12 : -1 });
-      } else if (e.key >= "1" && e.key <= "8" && !e.ctrlKey && !e.altKey) {
+      } else if (/^(Digit|Numpad)[1-8]$/.test(e.code) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        // Physical number keys: on AZERTY keyboards they type & é " ' ( - è _ without Shift.
         const cur = this.getActivePattern();
         if (cur) {
           const sec = cur.pattern < 8 ? "A" : "B";
-          this.selectActiveSlot(`${cur.group + 1}${sec}${e.key}`);
+          this.selectActiveSlot(`${cur.group + 1}${sec}${e.code.slice(-1)}`);
         }
       }
     });
@@ -671,17 +710,28 @@ class Smiley303App {
     document.getElementById("global-banner").classList.add("hidden");
   }
 
-  toast(message, isError = false) {
+  /** Short message at the bottom. `undo` (a function) adds an UNDO button. */
+  toast(message, isError = false, undo = null) {
     const stack = document.getElementById("toast-stack");
     const el = document.createElement("div");
     el.className = "toast" + (isError ? " error" : "");
     el.textContent = message;
+    if (undo) {
+      const btn = document.createElement("button");
+      btn.className = "btn-mini";
+      btn.textContent = "UNDO";
+      btn.addEventListener("click", () => {
+        el.remove();
+        undo();
+      });
+      el.append(" ", btn);
+    }
     stack.appendChild(el);
     setTimeout(() => {
       el.style.opacity = "0";
       el.style.transition = "opacity 0.25s";
       setTimeout(() => el.remove(), 260);
-    }, 3400);
+    }, undo || isError ? 9000 : 3400);
   }
 
   /** Close the open dialog with Esc (one-shot listener, removed when the dialog closes). */

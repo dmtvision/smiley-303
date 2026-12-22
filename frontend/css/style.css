@@ -1429,6 +1429,12 @@ button:disabled {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
 }
 
+/* The stack lets clicks through; the UNDO button must still take them. */
+.toast button {
+  margin-left: 8px;
+  pointer-events: auto;
+}
+
 .toast.error {
   border-color: var(--danger);
   color: #ffd5dc;

@@ -34,6 +34,9 @@ desktop.ini
 .idea/
 *.swp
 
+# Dreamweaver sync notes (they contain the hosting server name)
+_notes/
+
 # Local tool settings
 .claude/
 node_modules/

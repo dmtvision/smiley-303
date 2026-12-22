@@ -75,10 +75,19 @@ export class WebBackupVault {
     this.db = null;
     this.memSnaps = new Map();
     this.memWorking = null;
+    this.onProblem = () => {}; // Called with a message when the browser refuses to store data
+    this._warned = false;
+  }
+
+  /** Say once that edits are not being saved (storage full or blocked by the browser). */
+  _warnNotSaved() {
+    if (this._warned) return;
+    this._warned = true;
+    this.onProblem("This browser refuses to store data: your patterns and backups will be lost when you close this tab. Use VAULT → ↓ .303BAK to keep a copy.");
   }
 
   async init() {
-    if (typeof indexedDB === "undefined") return;
+    if (typeof indexedDB === "undefined") return this._warnNotSaved();
     try {
       this.db = await new Promise((resolve, reject) => {
         const req = indexedDB.open(DB_NAME, 1);
@@ -96,6 +105,7 @@ export class WebBackupVault {
       });
     } catch {
       this.db = null;
+      this._warnNotSaved();
     }
   }
 
@@ -115,7 +125,9 @@ export class WebBackupVault {
     if (!this.db) return;
     try {
       await this._tx(STORE_STATE, "readwrite", (s) => s.put({ key: "working_bank", value: clean }));
-    } catch {}
+    } catch {
+      this._warnNotSaved();
+    }
   }
 
   async loadWorkingBank() {
@@ -152,11 +164,18 @@ export class WebBackupVault {
       non_empty_count,
       bank: cleanBank,
     };
-    this.memSnaps.set(id, record);
     if (this.db) {
+      // Ask the browser not to clear our backups when the disk gets full.
+      // (Only after a click: some browsers show a question.)
+      if (globalThis.navigator?.userActivation?.hasBeenActive) navigator.storage?.persist?.().catch(() => {});
       try {
         await this._tx(STORE_SNAPS, "readwrite", (s) => s.put(record));
-      } catch {}
+      } catch (err) {
+        // Never go on (e.g. with a push) as if the backup existed.
+        throw new Error(`The backup could not be saved in this browser (${err?.name || "storage error"}). Free some space: delete old backups in the VAULT.`);
+      }
+    } else {
+      this.memSnaps.set(id, record);
     }
     return this._meta(record);
   }
