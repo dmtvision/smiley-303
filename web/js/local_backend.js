@@ -308,16 +308,8 @@ export class LocalWebBackend {
       return { value: this.engine.setCC74(body.value, Boolean(body.force)) };
     }
 
-    if (path === "/api/hardware/lfo" && method === "POST") {
-      if (body.enabled !== undefined) this.engine.cc74.lfo_enabled = Boolean(body.enabled);
-      if (body.shape) this.engine.cc74.lfo_shape = body.shape;
-      if (body.rate_bars !== undefined) this.engine.cc74.lfo_rate_bars = Math.max(0.125, Math.min(16, Number(body.rate_bars)));
-      if (body.depth !== undefined) this.engine.cc74.lfo_depth = Math.max(0, Math.min(64, Math.round(Number(body.depth))));
-      if (body.center !== undefined) {
-        this.engine.cc74.lfo_center = Math.max(0, Math.min(127, Math.round(Number(body.center))));
-        this.engine.cc74.value = this.engine.cc74.lfo_center;
-      }
-      return { mo_cc74: { ...this.engine.cc74 } };
+    if (path === "/api/mod" && method === "POST") {
+      return { mod: this.engine.setMod(body.lfos) };
     }
 
     // --- Working Bank CRUD ---

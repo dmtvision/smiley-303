@@ -16,6 +16,8 @@ SHARED = [
     "js/bank_ui.js",
     "js/hardware_ui.js",
     "js/help_text.js",
+    "js/mod_core.js",
+    "js/mod_ui.js",
     "js/sequencer_ui.js",
     "js/sparkline.js",
     "js/vault_ui.js",
@@ -25,7 +27,7 @@ SHARED = [
 def main() -> None:
     for rel in SHARED:
         src, dst = ROOT / "frontend" / rel, ROOT / "web" / rel
-        if src.read_bytes() != dst.read_bytes():
+        if not dst.exists() or src.read_bytes() != dst.read_bytes():
             shutil.copyfile(src, dst)
             print(f"updated web/{rel}")
     print("web/ is in sync with frontend/.")

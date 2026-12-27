@@ -60,8 +60,11 @@ def test_full_api_workflow(tmp_path):
         cc = client.post("/api/hardware/cc74", json={"value": 92, "force": True}).json()
         assert cc["value"] == 92
 
-        lfo = client.post("/api/hardware/lfo", json={"enabled": True, "shape": "triangle", "rate_bars": 2, "depth": 30}).json()
-        assert lfo["mo_cc74"]["lfo_enabled"] is True
+        mod = client.post("/api/mod", json={"lfos": [{}, {"on": True, "target": "pitch", "rate": 2, "depth": 30}]}).json()["mod"]
+        assert mod["cutoff"] == 92
+        assert mod["lfos"][0]["on"] is False
+        assert mod["lfos"][1] == {"on": True, "target": "pitch", "shape": "sine", "rate": 2, "depth": 30}
+        assert client.get("/api/bootstrap").json()["status"]["mod"] == mod
 
         # 6. Export .seq, .syx, .mid, and .303bak + Vault restore
         assert len(client.get("/api/export/slot/3A1?fmt=seq").content) >= 146

@@ -124,13 +124,9 @@ class Smiley303WebApp {
         this.seqView.setPlayingStep(-1);
       }
       this.syncTopbar();
-    } else if (msg.type === "cc74") {
-      this.audio.setCC74(msg.value);
-      if (this.state.status.mo_cc74) this.state.status.mo_cc74.value = msg.value;
-      const lbl = document.getElementById("cc74-val-label");
-      const sl = document.getElementById("cc74-slider");
-      if (lbl) lbl.textContent = String(msg.value);
-      if (sl && document.activeElement !== sl) sl.value = String(msg.value);
+    } else if (msg.type === "mod") {
+      this.audio.setMod(msg.cutoff, msg.offsets);
+      if (this.currentView === "sequencer") this.seqView.modRack?.onMod(msg);
     } else if (msg.type === "status") {
       this.state.status = msg.status;
       this.syncTopbar();
@@ -515,6 +511,8 @@ class Smiley303WebApp {
     const st = this.state.status || {};
     const dot = document.getElementById("hw-status-dot");
     const txt = document.getElementById("hw-status-text");
+    this.seqView.modRack?.adopt(st.mod);
+    if (this.state.bank && this.seqView._built) this.seqView._markRack();
     dot.className = "status-dot" + (!st.connected ? " err" : !st.simulated ? " usb" : "");
     txt.textContent = st.connected
       ? `${st.device_model || "TD-3"} · ${st.simulated ? "WEB SIM" : "WEBMIDI"}`
@@ -612,6 +610,9 @@ class Smiley303WebApp {
       } else if (e.key.toLowerCase() === "a" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         this.seqView.toggleABCompare();
+      } else if (e.key.toLowerCase() === "l" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (!e.repeat) this.seqView.modRack?.toggle(e.shiftKey ? 1 : 0);
       } else if (e.key === "[" || e.key === "ArrowLeft") {
         e.preventDefault();
         this.seqView.runTransform({ op: "shift", delta: -1 });

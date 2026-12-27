@@ -30,6 +30,7 @@ import {
 import { LocalWebBackend } from "../web/js/local_backend.js";
 import { WebBackupVault, diffBanks } from "../web/js/web_vault.js";
 import { WebMidiEngine, buildStarterBank } from "../web/js/webmidi_engine.js";
+import { applyToStep, continuousMods, wave } from "../web/js/mod_core.js";
 import { HELP_TEXT, SHORTCUTS } from "../web/js/help_text.js";
 import { readFileSync, readdirSync } from "node:fs";
 
@@ -140,7 +141,7 @@ function checkBalanced(sent, label) {
 for (const genre of ["acid_techno", "acid_house", "psytrance_rolling"]) {
   for (let seed = 0; seed < 40; seed++) {
     const eng = new WebMidiEngine(() => {});
-    clearInterval(eng._lfoTimer);
+    clearInterval(eng._modTimer);
     const sent = [];
     eng.outPort = { send: (bytes) => sent.push(bytes) };
     eng.simulated = false;
@@ -153,6 +154,55 @@ for (const genre of ["acid_techno", "acid_house", "psytrance_rolling"]) {
     eng.stop();
     checkBalanced(sent, `${genre} seed ${seed}`);
   }
+}
+
+// LIVE MOD: same values as the desktop edition (tests/test_modulation.py reads the same file).
+const near = (a, b, label) => assert.ok(Math.abs(a - b) < 1e-4, `${label}: ${a} instead of ${b}`);
+const modValues = JSON.parse(readFileSync(new URL("./modulation_values.json", import.meta.url), "utf8"));
+for (const [shape, cycles, seed, want] of modValues.waves) near(wave(shape, cycles, seed), want, `${shape} at ${cycles}`);
+for (const [lfos, bars, want] of modValues.continuous) {
+  const got = continuousMods(lfos, bars);
+  assert.deepEqual(Object.keys(got), Object.keys(want));
+  for (const k of Object.keys(want)) near(got[k], want[k], k);
+}
+for (const [lfos, bars, pitch, accent, [wantPitch, wantAccent, wantGate]] of modValues.steps) {
+  const got = applyToStep(lfos, bars, pitch, accent);
+  assert.deepEqual([got.pitch, got.accent], [wantPitch, wantAccent]);
+  near(got.gate, wantGate, "gate");
+}
+
+// LFOs on octave and note length leave no stuck note; pitch and cutoff go back when they stop.
+{
+  const eng = new WebMidiEngine(() => {});
+  clearInterval(eng._modTimer);
+  const sent = [];
+  eng.outPort = { send: (bytes) => sent.push(bytes) };
+  eng.simulated = false;
+  const tick = () => {
+    eng._modLastTick = 0;
+    eng._modTime = performance.now() - 50;
+    eng._tickMod();
+  };
+  tick();
+  assert.equal(sent.length, 0, "nothing is sent before modulation is used");
+  eng.setMod([{ on: true, target: "octave", shape: "random", rate: 1 / 16, depth: 100 }, { on: true, target: "gate", depth: 100 }]);
+  eng.playing = true;
+  const p = generatePattern({ genre: "acid_techno", root_note: "A", seed: 5 });
+  for (let i = 0; i < p.length * 8; i++) {
+    eng._modBars = i / 16;
+    eng._fireStep(p, i % p.length, 110, 0);
+  }
+  eng.stop();
+  checkBalanced(sent, "LFO on octave and length");
+  eng.setCC74(80);
+  eng.setMod([{ target: "pitch", rate: 0.25 }, { target: "cutoff", rate: 0.5, depth: 50 }]);
+  for (let i = 0; i < 40; i++) tick();
+  const bends = sent.filter((b) => b[0] === 0xe0).map((b) => b[1] + b[2] * 128 - 8192);
+  assert.ok(Math.min(...bends) === -8191 && Math.max(...bends) === 8191);
+  eng.setMod([{ on: false }, { on: false }]);
+  tick();
+  assert.deepEqual(sent.filter((b) => b[0] === 0xe0).at(-1), [0xe0, 0, 64]);
+  assert.equal(sent.filter((b) => b[0] === 0xb0 && b[1] === 74).at(-1)[2], 80);
 }
 
 // Nothing the user made may be lost silently (same rules as tests/test_safety.py).
@@ -204,8 +254,8 @@ assert.equal(reconnectedTo, "TD-3-MO");
 
 // After a long freeze, playback goes on from now instead of firing every missed step at once.
 const late = new WebMidiEngine(() => {});
-clearInterval(late._lfoTimer);
-clearInterval(backend.engine._lfoTimer);
+clearInterval(late._modTimer);
+clearInterval(backend.engine._modTimer);
 let fired = 0;
 late._fireStep = () => fired++;
 late.playing = true;

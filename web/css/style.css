@@ -20,6 +20,8 @@
   --acid-glow: rgba(255, 230, 0, 0.35);
   --slide: #00e5ff;
   --slide-dim: rgba(0, 229, 255, 0.16);
+  --mod: #b792ff; /* LIVE MOD: everything an LFO moves */
+  --mod-dim: rgba(183, 146, 255, 0.16);
   --danger: #ff3d5a;
   --danger-dim: rgba(255, 61, 90, 0.15);
   --ok: #38e58d;
@@ -480,8 +482,8 @@ button:disabled {
 }
 
 .seq-side {
-  width: 320px;
-  flex: 0 0 320px;
+  width: 336px;
+  flex: 0 0 336px;
   background: var(--surface);
   border-left: 1px solid var(--border);
   display: flex;
@@ -612,6 +614,152 @@ button:disabled {
 
 .qs-btn.active.has-data::after {
   background: #0c0c0d;
+}
+
+/* Pattern rack: 4 groups × (A1-A8, B1-B8), every slot in sight */
+.pat-rack {
+  display: grid;
+  grid-template-columns: 22px 1fr 1fr;
+  gap: 3px 8px;
+  align-items: center;
+  padding: 8px 10px;
+}
+
+.rack-group {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--text-dim);
+}
+
+.rack-section {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.rack-tile {
+  position: relative;
+  height: 30px;
+  padding: 1px 2px 1px 24px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.rack-tile .slot-sparkline {
+  height: 26px;
+}
+
+.rack-id {
+  position: absolute;
+  left: 3px;
+  top: 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+
+.rack-chain {
+  position: absolute;
+  left: 3px;
+  bottom: 1px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-style: normal;
+  color: var(--ok);
+}
+
+.rack-tile.empty .rack-id {
+  color: var(--text-muted);
+}
+
+.rack-tile.unsent::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--acid);
+}
+
+.rack-tile.playing {
+  border-color: var(--ok);
+  background: var(--ok-dim);
+}
+
+.rack-tile.active {
+  border-color: var(--acid);
+  box-shadow: 0 0 0 1px var(--acid);
+}
+
+.rack-tile.active .rack-id {
+  color: var(--acid);
+}
+
+/* Low windows: keep the 64 slots, but thinner, so that the piano roll stays in sight. */
+@media (max-height: 820px) {
+  .rack-tile { height: 20px; }
+  .rack-tile .slot-sparkline { height: 16px; }
+  .rack-chain { left: auto; right: 3px; }
+  #gen-genre-desc { display: none; } /* also in each genre's tooltip */
+}
+
+/* Every choice as a button: genres, keys, scales */
+.gen-options {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 12px;
+}
+
+.opt-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.opt-grid,
+.opt-keys {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+}
+
+.opt-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.opt-grid.scales { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.opt-keys { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+
+.gen-options button {
+  padding: 3px 4px;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.opt-keys button {
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.opt-keys .black {
+  background: var(--bg);
+}
+
+.gen-options button.active {
+  background: var(--acid);
+  border-color: var(--acid);
+  color: #0c0c0d;
+  font-weight: 700;
+}
+
+/* Narrow windows: fewer columns rather than cut names. */
+@media (max-width: 1560px) {
+  .gen-options .opt-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .gen-options .opt-grid.scales { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .gen-options button { font-size: 10.5px; }
 }
 
 /* Generator Bar */
@@ -888,14 +1036,245 @@ button:disabled {
   margin-bottom: 8px;
 }
 
-.cc74-slider-wrap {
+.mod-rack {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
-.cc74-slider-wrap input[type="range"] {
+.mod-rack .side-section-title,
+.mod-count.on {
+  color: var(--mod);
+}
+
+.mod-rack .side-section-title {
+  margin-bottom: 0;
+}
+
+.mod-count {
+  color: var(--text-muted);
+}
+
+.mod-rack button {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 2px;
+  min-width: 0;
+}
+
+.mod-rack button:disabled {
+  opacity: 0.32;
+}
+
+.mod-rack svg path {
+  fill: none;
+  stroke: var(--text-dim);
+  stroke-width: 1.6;
+}
+
+.mod-rack button.active {
+  background: var(--mod-dim);
+  border-color: var(--mod);
+  color: var(--mod);
+}
+
+.mod-rack button.active svg path {
+  stroke: var(--mod);
+}
+
+.mod-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.mod-presets button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 25px;
+  letter-spacing: -0.02em;
+}
+
+.mod-presets svg {
+  flex: 0 0 22px;
+  width: 22px;
+}
+
+.mod-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 7px;
+}
+
+.mod-card.on {
+  border-color: var(--mod);
+}
+
+.mod-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mod-rack .mod-power {
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+.mod-power::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.mod-rack .mod-card.on .mod-power {
+  background: var(--mod);
+  border-color: var(--mod);
+  color: #0c0c0d;
+}
+
+.mod-card.on .mod-power::before {
+  background: #0c0c0d;
+}
+
+.mod-readout {
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+
+.mod-card.on .mod-readout {
+  color: var(--text);
+}
+
+.mod-card.no-effect .mod-readout {
+  color: var(--danger);
+}
+
+.mod-rack .mod-hold {
+  padding: 4px 12px;
+  touch-action: none;
+}
+
+.mod-rack .mod-hold.held {
+  background: var(--mod);
+  border-color: var(--mod);
+  color: #0c0c0d;
+}
+
+.mod-wave {
+  position: relative;
+  height: 44px;
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.mod-wave svg {
+  display: block;
   width: 100%;
+  height: 100%;
+}
+
+.mod-wave line {
+  stroke: var(--border);
+  vector-effect: non-scaling-stroke;
+}
+
+.mod-rack .mod-wave path {
+  vector-effect: non-scaling-stroke;
+}
+
+.mod-rack .mod-card.on .mod-wave path {
+  stroke: var(--mod);
+}
+
+.mod-band {
+  fill: var(--mod-dim);
+}
+
+.mod-top,
+.mod-bottom {
+  position: absolute;
+  right: 4px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text);
+  background: rgba(20, 20, 22, 0.72);
+  padding: 0 2px;
+}
+
+.mod-top { top: 1px; }
+.mod-bottom { bottom: 1px; }
+
+.mod-dot {
+  position: absolute;
+  display: none;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 8px var(--mod);
+}
+
+.mod-targets,
+.mod-shapes,
+.mod-rates {
+  display: grid;
+  gap: 3px;
+}
+
+.mod-targets { grid-template-columns: repeat(4, 1fr); }
+.mod-shapes { grid-template-columns: repeat(6, 1fr); }
+.mod-rates { grid-template-columns: repeat(8, 1fr); }
+
+.mod-targets small {
+  display: block;
+  font-size: 8.5px;
+  font-weight: 500;
+  color: var(--text-dim);
+}
+
+.mod-shapes svg {
+  display: block;
+  margin: 0 auto;
+}
+
+.mod-slider {
+  display: grid;
+  grid-template-columns: 48px 1fr 52px;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.mod-slider input {
+  width: 100%;
+  accent-color: var(--mod);
+}
+
+.mod-slider b {
+  text-align: right;
+  color: var(--text);
+}
+
+.mod-cutoff input {
   accent-color: var(--acid);
 }
 
@@ -906,6 +1285,11 @@ button:disabled {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 6px 8px;
+}
+
+.knob-cell.modulated {
+  border-color: var(--mod);
+  box-shadow: inset 0 0 0 1px var(--mod);
 }
 
 .knob-grid {
@@ -970,22 +1354,40 @@ button:disabled {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 6px;
   padding-right: 4px;
 }
 
+/* The group name sits on the left, so that the 64 slots fit on one screen. */
 .bank-group-card {
+  display: flex;
+  gap: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 10px 12px;
+  padding: 6px 10px;
 }
 
 .bank-group-header {
+  flex: 0 0 74px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+}
+
+.bank-group-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.bank-group-rows {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 
 .bank-group-title {
@@ -998,10 +1400,9 @@ button:disabled {
 
 .bank-section-row {
   display: grid;
-  grid-template-columns: 28px repeat(8, 1fr);
+  grid-template-columns: 28px repeat(8, minmax(0, 1fr));
   gap: 6px;
   align-items: stretch;
-  margin-bottom: 6px;
 }
 
 .bank-section-label {
@@ -1022,13 +1423,12 @@ button:disabled {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 6px 7px;
+  padding: 4px 7px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   cursor: pointer;
   transition: border-color 0.12s, background 0.12s, transform 0.08s;
-  min-height: 76px;
 }
 
 .slot-card:hover {

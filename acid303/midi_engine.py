@@ -9,7 +9,8 @@ Implements every critical hardware & real-time engineering safeguard:
   dynamic Accent velocity computed from hardware Accent Threshold (0x11), stuck-note guard
 - Decoupled MIDI Clock Transport vs Live MIDI Note streaming (prevents double-triggering)
 - Hardware Scratch-Slot Audition Mode (writes to 4B8 & triggers internal HW sequencer via MIDI Clock)
-- TD-3-MO CC 74 Filter Cutoff controller + synced LFO modulator (deduplicated & ~40Hz rate-limited)
+- TD-3-MO CC 74 Filter Cutoff controller (deduplicated & rate-limited)
+- LIVE MOD: two tempo-synced LFOs on cutoff, pitch bend, accents, note length, octave (modulation.py)
 - Built-in Virtual TD-3-MO Simulator so the entire app works cleanly even without hardware plugged in
 """
 
@@ -17,7 +18,6 @@ from __future__ import annotations
 
 import collections
 import ctypes
-import math
 import queue
 import sys
 import threading
@@ -26,6 +26,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tu
 
 import mido
 
+from . import modulation
 from .generator import generate_pattern, generate_variation_arc
 from .models import (
     Bank64,
@@ -188,17 +189,17 @@ class MidiEngine:
         # Notes we sent a Note On for and not yet a Note Off (see _send_raw_msg / _flush_all_notes).
         self._held_notes: Set[int] = set()
 
-        # TD-3-MO CC 74 Filter Cutoff & Synced LFO state
-        self._cc74_value: int = 64
+        # LIVE MOD: two LFOs (see modulation.py) + the CC 74 cutoff they move around
+        self._lfos: List[Dict[str, Any]] = modulation.default_lfos()
+        self._cc74_value: int = 64  # slider position (centre of a cutoff LFO)
         self._cc74_last_sent: int = -1
-        self._cc74_last_time: float = 0.0
-        self._lfo_enabled: bool = False
-        self._lfo_shape: str = "sine"  # sine | triangle | saw | square | random
-        self._lfo_rate_bars: float = 2.0  # 0.25, 0.5, 1, 2, 4, 8 bars
-        self._lfo_depth: int = 38  # 0..64
-        self._lfo_center: int = 64  # 0..127
-        self._lfo_phase: float = 0.0
-        self._lfo_sh_val: float = 0.0
+        self._cc74_used: bool = False  # never send CC 74 before the slider or an LFO is used
+        self._bend_last_sent: int = 0
+        self._mod_active: bool = False
+        self._mod_last_tick: float = 0.0
+        # Song position in bars (4 beats) at a given time; 0 = the last PLAY.
+        self._mod_bars: float = 0.0
+        self._mod_time: float = time.perf_counter()
 
         # SysEx bulk transfer cancellation flag
         self._transfer_cancel = threading.Event()
@@ -277,14 +278,7 @@ class MidiEngine:
                 "current_step": self._current_step,
                 "transfer_active": self._transfer_active,
                 "config": self.hardware_config.to_dict(),
-                "mo_cc74": {
-                    "value": self._cc74_value,
-                    "lfo_enabled": self._lfo_enabled,
-                    "lfo_shape": self._lfo_shape,
-                    "lfo_rate_bars": self._lfo_rate_bars,
-                    "lfo_depth": self._lfo_depth,
-                    "lfo_center": self._lfo_center,
-                },
+                "mod": self.get_mod(),
             }
 
     def connect(
@@ -297,6 +291,7 @@ class MidiEngine:
         """Connect to real TD-3 / TD-3-MO USB MIDI ports or switch to Virtual Simulator."""
         self.stop_playback()
         with self._lock:
+            self._release_mod()
             self._close_ports_locked()
             self.last_error = ""
 
@@ -382,7 +377,9 @@ class MidiEngine:
     def shutdown(self) -> None:
         self.stop_playback()
         self._stop_event.set()
+        self._seq_thread.join(timeout=0.5)
         with self._lock:
+            self._release_mod()
             self._close_ports_locked()
 
     # ------------------------------------------------------------------
@@ -777,54 +774,86 @@ class MidiEngine:
         threading.Thread(target=_off, daemon=True).start()
 
     # ------------------------------------------------------------------
-    # TD-3-MO CC 74 Filter Cutoff & Synced LFO
+    # LIVE MOD: CC 74 filter cutoff (TD-3-MO) and the two LFOs
     # ------------------------------------------------------------------
 
-    def set_mo_cc74(self, value: int, force: bool = False) -> int:
-        val = max(0, min(127, int(value)))
-        now = time.perf_counter()
+    def get_mod(self) -> Dict[str, Any]:
+        return {"cutoff": self._cc74_value, "lfos": [dict(lfo) for lfo in self._lfos]}
+
+    def set_mod(self, patches: Sequence[Any]) -> Dict[str, Any]:
+        """Change some settings of LFO 1 and/or 2, e.g. ``[{}, {"on": True, "target": "pitch"}]``."""
         with self._lock:
-            self._cc74_value = val
-            self._lfo_center = val
-        if self.device_model != "TD-3-MO":
-            return val
-        # Rate-limit & deduplicate at ~40Hz (25ms) to prevent USB MIDI jitter
-        if force or (val != self._cc74_last_sent and (now - self._cc74_last_time) >= 0.024):
-            self._cc74_last_sent = val
-            self._cc74_last_time = now
+            patches = list(patches)[: len(self._lfos)] + [None] * (len(self._lfos) - len(patches))
+            self._lfos = [modulation.clean_lfo(p, lfo) for p, lfo in zip(patches, self._lfos)]
+            return self.get_mod()
+
+    def set_mo_cc74(self, value: int, force: bool = False) -> int:
+        """Move the cutoff. The engine thread sends it (rate-limited), or at once with `force`."""
+        with self._lock:
+            self._cc74_value = max(0, min(127, int(value)))
+            self._cc74_used = True
+            if force:
+                self._send_cutoff(self._cc74_value)
+            return self._cc74_value
+
+    def _send_cutoff(self, value: float) -> int:
+        val = max(0, min(127, int(round(value))))
+        if val != self._cc74_last_sent and self.device_model == "TD-3-MO":
             ch = self.hardware_config.midi_in_channel & 0x0F
-            self._send_raw_msg(mido.Message("control_change", control=74, value=val, channel=ch))
-            self._emit({"type": "cc74", "value": val})
+            if self._send_raw_msg(mido.Message("control_change", control=74, value=val, channel=ch)):
+                self._cc74_last_sent = val
         return val
 
-    def set_mo_lfo(
-        self,
-        enabled: Optional[bool] = None,
-        shape: Optional[str] = None,
-        rate_bars: Optional[float] = None,
-        depth: Optional[int] = None,
-        center: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    def _send_bend(self, semitones: float) -> None:
+        """Pitch bend, limited to the bend range set in the TD-3 (0 = the TD-3 ignores bend)."""
+        bend_range = self.hardware_config.pitch_bend_range
+        bend = int(round(semitones / bend_range * 8191)) if bend_range > 0 else 0
+        bend = max(-8191, min(8191, bend))
+        if bend != self._bend_last_sent:
+            ch = self.hardware_config.midi_in_channel & 0x0F
+            if self._send_raw_msg(mido.Message("pitchwheel", pitch=bend, channel=ch)):
+                self._bend_last_sent = bend
+
+    def _release_mod(self) -> None:
+        """Leave the TD-3 as it was: no pitch bend, cutoff back on the slider position."""
         with self._lock:
-            if enabled is not None:
-                self._lfo_enabled = bool(enabled)
-            if shape in ("sine", "triangle", "saw", "square", "random"):
-                self._lfo_shape = shape
-            if rate_bars is not None:
-                self._lfo_rate_bars = max(0.125, min(16.0, float(rate_bars)))
-            if depth is not None:
-                self._lfo_depth = max(0, min(64, int(depth)))
-            if center is not None:
-                self._lfo_center = max(0, min(127, int(center)))
-                self._cc74_value = self._lfo_center
-            return {
-                "value": self._cc74_value,
-                "lfo_enabled": self._lfo_enabled,
-                "lfo_shape": self._lfo_shape,
-                "lfo_rate_bars": self._lfo_rate_bars,
-                "lfo_depth": self._lfo_depth,
-                "lfo_center": self._lfo_center,
-            }
+            self._send_bend(0.0)
+            if self._cc74_used and self._cc74_last_sent >= 0:
+                self._send_cutoff(self._cc74_value)
+            # A machine connected next has received nothing yet.
+            self._cc74_last_sent = -1
+            self._bend_last_sent = 0
+
+    def _mod_position(self, now: float) -> float:
+        return self._mod_bars + (now - self._mod_time) * self._bpm / 240.0
+
+    def _tick_mod(self, now: float) -> None:
+        """Move the continuous targets. Called by the engine thread, playing or not."""
+        # Nothing between the SysEx messages of a transfer.
+        if self._transfer_active or now - self._mod_last_tick < 0.012:
+            return
+        self._mod_last_tick = now
+        with self._lock:
+            lfos = self._lfos
+            # Re-anchor on every tick, so that a tempo change does not make the waves jump.
+            self._mod_bars, self._mod_time = self._mod_position(now), now
+            bars = self._mod_bars
+            offsets = modulation.continuous(lfos, bars)
+            if "cutoff" in offsets:
+                self._cc74_used = True
+            cutoff = self._cc74_value + offsets.get("cutoff", 0.0)
+            if self._cc74_used:
+                cutoff = self._send_cutoff(cutoff)
+            self._send_bend(offsets.get("pitch", 0.0))
+        active = any(lfo["on"] for lfo in lfos)
+        if active or self._mod_active:  # one last event when the LFOs stop: back to zero
+            self._emit({
+                "type": "mod",
+                "bars": round(bars, 4),
+                "cutoff": max(0, min(127, int(round(cutoff)))),
+                "offsets": {k: round(v, 3) for k, v in offsets.items()},
+            })
+        self._mod_active = active
 
     def _compute_velocities(self) -> Tuple[int, int]:
         """Compute dynamic accent & normal velocities from actual hardware threshold (0x11)."""
@@ -847,7 +876,7 @@ class MidiEngine:
             next_pulse = time.perf_counter()
             pulse_in_step = 0
             step_index = 0
-            last_lfo_t = time.perf_counter()
+            step_bars = 0.0  # song position of the next step, in bars
 
             while not self._stop_event.is_set():
                 now = time.perf_counter()
@@ -861,25 +890,11 @@ class MidiEngine:
                     if self._currently_sounding_note == note_to_off:
                         self._currently_sounding_note = None
 
-                # Service TD-3-MO synced CC 74 LFO at ~40Hz
-                if self._lfo_enabled and self.device_model == "TD-3-MO" and (now - last_lfo_t) >= 0.025:
-                    dt = now - last_lfo_t
-                    last_lfo_t = now
-                    bar_sec = (60.0 / self._bpm) * 4.0
-                    cycle_sec = max(0.1, bar_sec * self._lfo_rate_bars)
-                    prev_phase = self._lfo_phase
-                    self._lfo_phase = (self._lfo_phase + dt / cycle_sec) % 1.0
-                    val = self._eval_lfo(self._lfo_phase, prev_phase)
-                    cc_val = max(0, min(127, int(round(self._lfo_center + val * self._lfo_depth))))
-                    if cc_val != self._cc74_last_sent:
-                        self._cc74_last_sent = cc_val
-                        self._cc74_value = cc_val
-                        ch = self.hardware_config.midi_in_channel & 0x0F
-                        self._send_raw_msg(mido.Message("control_change", control=74, value=cc_val, channel=ch))
-                        self._emit({"type": "cc74", "value": cc_val})
+                self._tick_mod(now)
 
                 if not self._playing:
                     step_index = 0
+                    step_bars = 0.0
                     pulse_in_step = 0
                     next_pulse = time.perf_counter() + 0.01
                     time.sleep(0.008)
@@ -907,6 +922,13 @@ class MidiEngine:
                 if next_pulse < now - 0.1:
                     next_pulse = now
 
+                # Note Offs are normally sent on the next clock pulse. When an LFO moves the note
+                # length, that is too coarse to hear the movement: send them exactly on time.
+                pending = self._pending_note_off_at
+                if pending is not None and pending[0] < next_pulse and modulation.gate_active(self._lfos):
+                    _precise_sleep_until(pending[0])
+                    continue
+
                 _precise_sleep_until(next_pulse)
                 if not self._playing:
                     continue
@@ -916,6 +938,9 @@ class MidiEngine:
 
                 if pulse_in_step == 0:
                     step_dur_sec = pulse_sec * pulses_per_step
+                    with self._lock:
+                        self._mod_bars, self._mod_time = step_bars, time.perf_counter()
+                    step_bars += step_dur_sec * bpm / 240.0
                     self._trigger_step(pat, step_index, step_dur_sec, output_mode)
 
                 pulse_in_step += 1
@@ -938,24 +963,18 @@ class MidiEngine:
             return self._pattern_chain[idx]
         return self._live_pattern
 
-    def _eval_lfo(self, phase: float, prev_phase: float) -> float:
-        if self._lfo_shape == "sine":
-            return math.sin(phase * 2.0 * math.pi)
-        if self._lfo_shape == "triangle":
-            return 1.0 - 4.0 * abs(phase - 0.5)
-        if self._lfo_shape == "saw":
-            return 1.0 - 2.0 * phase
-        if self._lfo_shape == "square":
-            return 1.0 if phase < 0.5 else -1.0
-        # sample & hold random on wrap
-        if phase < prev_phase:
-            self._lfo_sh_val = ((hash((time.perf_counter(), phase)) % 2000) / 1000.0) - 1.0
-        return self._lfo_sh_val
-
     def _trigger_step(self, pat: Pattern, step_idx: int, step_dur_sec: float, output_mode: str) -> None:
         st = pat.steps[step_idx]
         prev_st = pat.steps[(step_idx - 1) % pat.length]
         self._current_step = step_idx
+
+        # LIVE MOD on accents, note length and octave: read the waves in the middle of the step.
+        lfos = self._lfos
+        pitch, accent, gate_offset = st.pitch, st.accent, 0.0
+        if st.gate == "note":
+            middle = self._mod_bars + step_dur_sec * self._bpm / 480.0
+            pitch, accent, gate_offset = modulation.apply_to_step(lfos, middle, st.pitch, st.accent)
+        gate_ratio = max(0.1, min(0.95, (0.62 if accent else 0.52) + gate_offset))
 
         # Broadcast playhead & step event to UI (for visual LED + WebAudio 303/909 sync!)
         self._emit({
@@ -965,9 +984,10 @@ class MidiEngine:
             "chain_index": self._chain_index if self._pattern_chain else -1,
             "length": pat.length,
             "triplet": pat.triplet,
-            "pitch": st.pitch,
+            "pitch": pitch,
             "gate": st.gate,
-            "accent": st.accent,
+            "accent": accent,
+            "gate_ratio": round(gate_ratio, 3) if gate_offset else None,
             "slide": st.slide,
             "prev_slide": prev_st.slide,
             "step_dur": round(step_dur_sec, 4),
@@ -978,7 +998,7 @@ class MidiEngine:
             return
 
         ch = self.hardware_config.midi_in_channel & 0x0F
-        midi_note = max(0, min(127, st.pitch + self.live_midi_offset))
+        midi_note = max(0, min(127, pitch + self.live_midi_offset))
         acc_vel, norm_vel = self._compute_velocities()
 
         if st.gate == "rest":
@@ -1000,7 +1020,7 @@ class MidiEngine:
             return
 
         # New sounding Note!
-        vel = acc_vel if st.accent else norm_vel
+        vel = acc_vel if accent else norm_vel
         prev_note = self._currently_sounding_note
 
         if prev_note is not None and prev_st.slide and prev_note == midi_note:
@@ -1029,5 +1049,4 @@ class MidiEngine:
         if st.slide or next_st.gate == "tie":
             self._pending_note_off_at = None
         else:
-            gate_ratio = 0.62 if st.accent else 0.52
             self._pending_note_off_at = (time.perf_counter() + step_dur_sec * gate_ratio, midi_note)

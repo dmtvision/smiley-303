@@ -1,14 +1,20 @@
 /**
  * Sequencer View:
- * - Slot quick-switcher (Group 1-4, A/B, 1-8), Length 1-16, Triplet, A/B Compare, Undo/Redo, 4 Scratchpads
- * - Researched Acid Generator strip with collapsible TUNE drawer + 8x Variation Arc
+ * - Pattern rack: all 64 slots as thumbnails, one click to switch (Shift+click: add to the live chain)
+ * - Length 1-16, Triplet, A/B Compare, Undo/Redo, 4 Scratchpads
+ * - Acid Generator with every genre, root and scale in sight, collapsible TUNE drawer + 8x Variation Arc
  * - Interactive 16-step Piano Roll Canvas (click-drag pitch painting, right-click rest, cyan Slide arcs, yellow Accents)
  * - Per-step tactile control matrix (Note, Gate/Tie/Rest, ACC, SLD, LOCK)
  * - Transforms, Independent Lane Rotation, Polyrhythm Unroll & Live Pattern Chain bar
- * - Collapsible Right-Hand Drawer: TD-3-MO CC 74 Filter Cutoff + Synced LFO + Interactive Analog Patch Recall Sheet
+ * - Collapsible Right-Hand Drawer: LIVE MOD rack (mod_ui.js) + Interactive Analog Patch Recall Sheet
  */
 
-import { MAX_PITCH, MIN_PITCH, NOTE_NAMES, escapeHtml, isBlackKey, pitchToName, renderKnobSVG } from "./sparkline.js";
+import { ModRack } from "./mod_ui.js";
+import { MAX_PITCH, MIN_PITCH, NOTE_NAMES, escapeHtml, isBlackKey, pitchToName, renderKnobSVG, renderPatternSparklineSVG } from "./sparkline.js";
+
+/** Names short enough for a button; the full name and the era are in the tooltip. */
+const SHORT_GENRES = { deep_techno: "Deep Techno", psytrance_goa: "Goa Acid", rave_breakbeat: "Rave Acid" };
+const shortName = (item) => SHORT_GENRES[item.key] || item.name.split(/ \/ | \(/)[0];
 
 export class SequencerView {
   constructor(container, app) {
@@ -39,6 +45,7 @@ export class SequencerView {
     this.painting = false;
     this.paintMode = "note"; // 'note' | 'rest'
     this.lastPaintedStep = -1;
+    this.lane = "pitch"; // what ROT and RND act on
     this.hoverStep = -1;
     this.playingStep = -1;
 
@@ -54,6 +61,7 @@ export class SequencerView {
       this._built = true;
     }
     this._syncHeader(pat);
+    this._renderRack();
     this.updateSyncBar(pat);
     this._syncGeneratorUI();
     this._renderStepControls(pat);
@@ -64,6 +72,7 @@ export class SequencerView {
 
   renderFast(pat, includeSide = false) {
     if (!this._built || !pat) return;
+    this._updateRackTile(pat);
     this.updateSyncBar(pat);
     this._renderStepControls(pat);
     this.drawPianoRoll();
@@ -88,6 +97,7 @@ export class SequencerView {
     const isSynced = Boolean(hwSig && pat.signature && hwSig === pat.signature);
     const isUnknown = !hwSig;
 
+    this.container.querySelector(`[data-rack="${pat.slot_id}"]`)?.classList.toggle("unsent", !isSynced && !isUnknown);
     bar.classList.toggle("dirty", !isSynced && !isUnknown);
     pill.className = "sync-pill " + (isSynced ? "synced" : isUnknown ? "unknown" : "dirty");
     pill.textContent = isSynced
@@ -157,20 +167,13 @@ export class SequencerView {
             </div>
           </div>
 
-          <!-- 1. Slot & Pattern Control Header -->
+          <!-- 1a. Pattern rack: all 64 slots in sight -->
+          <div class="panel pat-rack" id="pat-rack"></div>
+
+          <!-- 1b. Pattern Control Header -->
           <div class="panel row-between" id="seq-header-panel">
             <div class="row">
               <span class="slot-badge" id="seq-slot-badge">1A1</span>
-              <div class="quick-slot-strip" id="seq-group-strip">
-                ${[0, 1, 2, 3].map((g) => `<button class="qs-btn" data-g="${g}">G${g + 1}</button>`).join("")}
-              </div>
-              <div class="quick-slot-strip" id="seq-sec-strip">
-                <button class="qs-btn" data-sec="A">A</button>
-                <button class="qs-btn" data-sec="B">B</button>
-              </div>
-              <div class="quick-slot-strip" id="seq-num-strip">
-                ${[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<button class="qs-btn" data-num="${n}">${n}</button>`).join("")}
-              </div>
               <input type="text" class="pattern-name-input" id="seq-pat-name" placeholder="Pattern name..." />
             </div>
 
@@ -190,13 +193,13 @@ export class SequencerView {
               </div>
               <button class="btn-mini btn-acid" id="btn-push-slot" title="Write this pattern to TD-3 hardware">PUSH SLOT</button>
               <button class="btn-mini btn-cyan" id="btn-hw-scratch" title="Push to safe scratch slot 4B8 and play on TD-3 internal sequencer">HW 4B8</button>
-              <select id="seq-export-select" style="font-family:var(--font-mono);font-size:11px;padding:3px 6px">
+              <select id="seq-export-select" style="width:88px;font-family:var(--font-mono);font-size:11px;padding:3px 6px">
                 <option value="">EXPORT ▾</option>
                 <option value="seq">SynthTribe .seq</option>
                 <option value="syx">Raw SysEx .syx</option>
                 <option value="mid">Standard MIDI .mid</option>
               </select>
-              <button class="btn-mini" id="btn-toggle-side" title="Toggle TD-3-MO CC74 & Analog Patch Drawer">MO / PATCH ▸</button>
+              <button class="btn-mini" id="btn-toggle-side" title="Show or hide the LIVE MOD rack and the analog patch sheet">MOD / PATCH ▸</button>
             </div>
           </div>
 
@@ -205,15 +208,6 @@ export class SequencerView {
             <div class="row-between">
               <div class="row">
                 <span class="gen-label">ACID GEN</span>
-                <select id="gen-genre" style="min-width:170px">
-                  ${genres.map((g) => `<option value="${g.key}">${g.name} (${g.era})</option>`).join("")}
-                </select>
-                <select id="gen-root" style="width:58px;font-family:var(--font-mono)">
-                  ${NOTE_NAMES.map((n) => `<option value="${n}">${n}</option>`).join("")}
-                </select>
-                <select id="gen-scale" style="min-width:155px">
-                  ${scales.map((s) => `<option value="${s.key}">${s.name}</option>`).join("")}
-                </select>
                 <label class="row" style="gap:5px;font-family:var(--font-mono);font-size:11px;color:var(--text-dim)">
                   CHAOS
                   <input type="range" id="gen-chaos" min="0" max="100" value="35" style="width:74px;accent-color:var(--acid)" />
@@ -224,6 +218,19 @@ export class SequencerView {
                 <button class="btn-mini" id="btn-gen-tune">TUNE ▾</button>
                 <button class="btn-acid" id="btn-generate" title="Generate new acid line (G) — locked steps are preserved">⚡ GENERATE</button>
                 <button class="btn-mini btn-cyan" id="btn-generate-arc" title="Generate a cohesive 8-variation performance arc (Intro -> Climax) across this section">⚡ FILL 8× ARC</button>
+              </div>
+            </div>
+            <div class="gen-options">
+              <div class="opt-grid" id="gen-genre">
+                ${genres.map((g) => `<button data-genre="${g.key}" title="${escapeHtml(`${g.name} (${g.era}) · ${g.bpm} BPM. ${g.description}`)}">${escapeHtml(shortName(g))}</button>`).join("")}
+              </div>
+              <div class="opt-col">
+                <div class="opt-keys" id="gen-root">
+                  ${NOTE_NAMES.map((n) => `<button data-root="${n}" class="${n.includes("#") ? "black" : ""}">${n}</button>`).join("")}
+                </div>
+                <div class="opt-grid scales" id="gen-scale">
+                  ${scales.map((sc) => `<button data-scale="${sc.key}" title="${escapeHtml(`${sc.name}: ${sc.vibe}`)}">${escapeHtml(shortName(sc))}</button>`).join("")}
+                </div>
               </div>
             </div>
             <div id="gen-genre-desc" style="font-size:11.5px;color:var(--text-dim)"></div>
@@ -289,13 +296,10 @@ export class SequencerView {
                 <button class="btn-mini btn-acid" data-tx="mutate">MUTATE 25%</button>
               </div>
               <div class="row">
-                <select id="tx-lane-select" style="font-family:var(--font-mono);font-size:11px;padding:3px 5px">
-                  <option value="pitch">PITCH LANE</option>
-                  <option value="gate">GATE LANE</option>
-                  <option value="accent">ACCENT LANE</option>
-                  <option value="slide">SLIDE LANE</option>
-                  <option value="octave">OCTAVE LANE</option>
-                </select>
+                <div class="segmented" id="tx-lane-select">
+                  ${[["pitch", "PITCH"], ["gate", "GATE"], ["accent", "ACCENT"], ["slide", "SLIDE"], ["octave", "OCTAVE"]]
+                    .map(([k, lbl]) => `<button class="seg-btn ${k === this.lane ? "active" : ""}" data-lane="${k}">${lbl}</button>`).join("")}
+                </div>
                 <button class="btn-mini" id="btn-rot-lane-l" title="Rotate selected lane left">◀ ROT</button>
                 <button class="btn-mini" id="btn-rot-lane-r" title="Rotate selected lane right">ROT ▶</button>
                 <button class="btn-mini" id="btn-rnd-lane" title="Randomize only selected lane">RND</button>
@@ -314,11 +318,16 @@ export class SequencerView {
           </div>
         </div>
 
-        <!-- Collapsible Right-Hand Drawer: TD-3-MO CC 74 / LFO + Analog Patch Recall -->
-        <aside class="seq-side" id="seq-side-drawer"></aside>
+        <!-- Collapsible Right-Hand Drawer: LIVE MOD rack + Analog Patch Recall -->
+        <aside class="seq-side" id="seq-side-drawer">
+          <div class="mod-rack" id="mod-rack"></div>
+          <div id="patch-sheet"></div>
+        </aside>
       </div>
     `;
 
+    this.modRack = new ModRack(this.container.querySelector("#mod-rack"), this.app);
+    this.modRack.adopt(this.app.state.status.mod);
     this._bindStaticEvents();
     this._bindPianoRollEvents();
     window.addEventListener("resize", () => this.drawPianoRoll());
@@ -327,29 +336,12 @@ export class SequencerView {
   _bindStaticEvents() {
     const q = (sel) => this.container.querySelector(sel);
 
-    // Group / Section / Pattern quick selectors
-    q("#seq-group-strip").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-g]");
-      if (!btn) return;
-      const g = Number(btn.dataset.g);
-      const cur = this.app.getActivePattern();
-      const sec = cur.pattern < 8 ? "A" : "B";
-      const num = (cur.pattern % 8) + 1;
-      this.app.selectActiveSlot(`${g + 1}${sec}${num}`);
-    });
-    q("#seq-sec-strip").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-sec]");
-      if (!btn) return;
-      const cur = this.app.getActivePattern();
-      const num = (cur.pattern % 8) + 1;
-      this.app.selectActiveSlot(`${cur.group + 1}${btn.dataset.sec}${num}`);
-    });
-    q("#seq-num-strip").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-num]");
-      if (!btn) return;
-      const cur = this.app.getActivePattern();
-      const sec = cur.pattern < 8 ? "A" : "B";
-      this.app.selectActiveSlot(`${cur.group + 1}${sec}${btn.dataset.num}`);
+    // Pattern rack
+    q("#pat-rack").addEventListener("click", (e) => {
+      const sid = e.target.closest("[data-rack]")?.dataset.rack;
+      if (!sid) return;
+      if (e.shiftKey) this.app.addToChain([sid]);
+      else this.app.selectActiveSlot(sid);
     });
 
     // Pattern name, length, triplet
@@ -436,13 +428,14 @@ export class SequencerView {
     q("#btn-toggle-side").addEventListener("click", () => {
       this.sideOpen = !this.sideOpen;
       q("#seq-side-drawer").classList.toggle("collapsed", !this.sideOpen);
-      q("#btn-toggle-side").textContent = this.sideOpen ? "MO / PATCH ▸" : "◂ MO / PATCH";
+      q("#btn-toggle-side").textContent = this.sideOpen ? "MOD / PATCH ▸" : "◂ MOD / PATCH";
       setTimeout(() => this.drawPianoRoll(), 30);
     });
 
     // Generator controls
-    q("#gen-genre").addEventListener("change", (e) => {
-      const key = e.target.value;
+    q("#gen-genre").addEventListener("click", (e) => {
+      const key = e.target.closest("[data-genre]")?.dataset.genre;
+      if (!key) return;
       this.genState.genre = key;
       const g = (this.app.state.genres || []).find((x) => x.key === key);
       if (g) {
@@ -453,13 +446,21 @@ export class SequencerView {
         this.genState.slide_density = null;
         this.genState.octave_jump = null;
         this.genState.root_anchor = null;
-        q("#gen-root").value = g.default_root;
-        q("#gen-scale").value = g.default_scale;
       }
       this._syncGeneratorUI();
     });
-    q("#gen-root").addEventListener("change", (e) => (this.genState.root_note = e.target.value));
-    q("#gen-scale").addEventListener("change", (e) => (this.genState.scale = e.target.value));
+    q("#gen-root").addEventListener("click", (e) => {
+      this.genState.root_note = e.target.closest("[data-root]")?.dataset.root || this.genState.root_note;
+      this._syncGeneratorUI();
+    });
+    q("#gen-scale").addEventListener("click", (e) => {
+      this.genState.scale = e.target.closest("[data-scale]")?.dataset.scale || this.genState.scale;
+      this._syncGeneratorUI();
+    });
+    q("#tx-lane-select").addEventListener("click", (e) => {
+      this.lane = e.target.closest("[data-lane]")?.dataset.lane || this.lane;
+      this.container.querySelectorAll("[data-lane]").forEach((b) => b.classList.toggle("active", b.dataset.lane === this.lane));
+    });
     q("#gen-chaos").addEventListener("input", (e) => {
       this.genState.chaos = Number(e.target.value);
       q("#gen-chaos-val").textContent = `${this.genState.chaos}%`;
@@ -520,17 +521,17 @@ export class SequencerView {
     });
 
     q("#btn-rot-lane-l").addEventListener("click", () => {
-      const lane = q("#tx-lane-select").value;
+      const lane = this.lane;
       if (lane === "octave") return this.app.toast("Use Pitch, Gate, Accent, or Slide for rotation.");
       this.runTransform({ op: "rotate_lane", lane, delta: -1 });
     });
     q("#btn-rot-lane-r").addEventListener("click", () => {
-      const lane = q("#tx-lane-select").value;
+      const lane = this.lane;
       if (lane === "octave") return this.app.toast("Use Pitch, Gate, Accent, or Slide for rotation.");
       this.runTransform({ op: "rotate_lane", lane, delta: 1 });
     });
     q("#btn-rnd-lane").addEventListener("click", () => {
-      const lane = q("#tx-lane-select").value;
+      const lane = this.lane;
       this.runTransform({
         op: "randomize_lane",
         lane,
@@ -645,20 +646,49 @@ export class SequencerView {
     q("#btn-triplet").classList.toggle("active", Boolean(pat.triplet));
     q("#btn-ab-compare").classList.toggle("active", this.compareActive);
 
-    const sec = pat.pattern < 8 ? "A" : "B";
-    const num = (pat.pattern % 8) + 1;
-    this.container.querySelectorAll("#seq-group-strip .qs-btn").forEach((b) => {
-      b.classList.toggle("active", Number(b.dataset.g) === pat.group);
-    });
-    this.container.querySelectorAll("#seq-sec-strip .qs-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.sec === sec);
-    });
-    this.container.querySelectorAll("#seq-num-strip .qs-btn").forEach((b) => {
-      const n = Number(b.dataset.num);
-      const sid = `${pat.group + 1}${sec}${n}`;
+  }
+
+  // ---------------- Pattern rack ----------------
+
+  _renderRack() {
+    const tile = (sid) => {
       const p = this.app.state.bank.patterns[sid];
-      b.classList.toggle("active", n === num);
-      b.classList.toggle("has-data", Boolean(p && !p.empty));
+      return `<button class="rack-tile" data-rack="${sid}"><span class="rack-id">${sid}</span>${renderPatternSparklineSVG(p, 100, 26)}<i class="rack-chain"></i></button>`;
+    };
+    const row = (g) =>
+      `<span class="rack-group">G${g + 1}</span>` +
+      ["A", "B"].map((sec) => `<div class="rack-section">${[1, 2, 3, 4, 5, 6, 7, 8].map((n) => tile(`${g + 1}${sec}${n}`)).join("")}</div>`).join("");
+    this.container.querySelector("#pat-rack").innerHTML = [0, 1, 2, 3].map(row).join("");
+    this._markRack();
+  }
+
+  /** Redraw one thumbnail after an edit. */
+  _updateRackTile(pat) {
+    const svg = this.container.querySelector(`[data-rack="${pat.slot_id}"] svg`);
+    if (svg) svg.outerHTML = renderPatternSparklineSVG(pat, 100, 26);
+    this._markRack();
+  }
+
+  /** Which slots are edited, empty, not yet on the TD-3, queued in the chain, playing. */
+  _markRack() {
+    const { bank, activeSlot, chain, activeChainIndex, status } = this.app.state;
+    const hw = this.app.state.hwSignatures || {};
+    const playing = status?.playing ? (chain.length ? chain[activeChainIndex] : activeSlot) : null;
+    this.container.querySelectorAll("[data-rack]").forEach((el) => {
+      const sid = el.dataset.rack;
+      const p = bank.patterns[sid];
+      const empty = !p.steps.slice(0, p.length).some((st) => st.gate !== "rest");
+      const unsent = Boolean(hw[sid] && p.signature && hw[sid] !== p.signature);
+      const queued = chain.map((id, i) => (id === sid ? i + 1 : 0)).filter(Boolean);
+      el.classList.toggle("active", sid === activeSlot);
+      el.classList.toggle("empty", empty);
+      el.classList.toggle("unsent", unsent);
+      el.classList.toggle("playing", sid === playing);
+      el.querySelector(".rack-chain").textContent = queued.length > 2 ? `${queued[0]}…` : queued.join(" ");
+      el.title =
+        `${sid} · ${empty ? "empty" : `${p.name || p.genre || "untitled"} · ${p.length} steps${p.triplet ? " · triplet" : ""}`}` +
+        (unsent ? " · not written to the TD-3 yet" : "") +
+        "\nClick: edit and play this pattern · Shift+click: add it to the live chain";
     });
   }
 
@@ -666,10 +696,10 @@ export class SequencerView {
     const q = (sel) => this.container.querySelector(sel);
     const g = (this.app.state.genres || []).find((x) => x.key === this.genState.genre);
     if (!g) return;
-    q("#gen-genre").value = g.key;
-    q("#gen-root").value = this.genState.root_note;
-    q("#gen-scale").value = this.genState.scale;
-    q("#gen-genre-desc").textContent = `${g.description} · Suggested tempo: ${g.bpm} BPM`;
+    for (const [attr, value] of [["genre", g.key], ["root", this.genState.root_note], ["scale", this.genState.scale]]) {
+      this.container.querySelectorAll(`[data-${attr}]`).forEach((b) => b.classList.toggle("active", b.dataset[attr] === value));
+    }
+    q("#gen-genre-desc").textContent = `${g.name} (${g.era}): ${g.description} · Suggested tempo: ${g.bpm} BPM`;
 
     const setT = (inp, lbl, cur, def) => {
       const pct = Math.round((cur !== null ? cur : def) * 100);
@@ -770,6 +800,7 @@ export class SequencerView {
   }
 
   _renderChainBar() {
+    this._markRack();
     const strip = this.container.querySelector("#live-chain-strip");
     const chain = this.app.state.chain || [];
     const activeIdx = this.app.state.activeChainIndex;
@@ -976,14 +1007,11 @@ export class SequencerView {
     }
   }
 
-  // ---------------- Right Drawer: TD-3-MO CC74 & Analog Patch Recall ----------------
+  // ---------------- Right Drawer: Analog Patch Recall (LIVE MOD is in mod_ui.js) ----------------
 
   _renderSideDrawer(pat) {
-    const drawer = this.container.querySelector("#seq-side-drawer");
-    drawer.classList.toggle("collapsed", !this.sideOpen);
-    const status = this.app.state.status || {};
-    const isMO = status.device_model === "TD-3-MO";
-    const mo = status.mo_cc74 || { value: 64, lfo_enabled: false, lfo_shape: "sine", lfo_rate_bars: 2, lfo_depth: 38, lfo_center: 64 };
+    this.container.querySelector("#seq-side-drawer").classList.toggle("collapsed", !this.sideOpen);
+    const drawer = this.container.querySelector("#patch-sheet");
     const patch = pat.patch || {};
 
     const coreKnobs = [
@@ -1004,37 +1032,6 @@ export class SequencerView {
     ];
 
     drawer.innerHTML = `
-      <div>
-        <div class="side-section-title">
-          <span>TD-3-MO FILTER (CC 74)</span>
-          <span style="color:${isMO ? "var(--ok)" : "var(--text-muted)"}">${isMO ? "ACTIVE" : "TD-3-MO ONLY"}</span>
-        </div>
-        <div class="cc74-slider-wrap" style="opacity:${isMO ? 1 : 0.45}">
-          <div class="row-between" style="font-family:var(--font-mono);font-size:11px">
-            <span>CUTOFF MOD</span>
-            <span id="cc74-val-label" style="color:var(--acid);font-weight:800">${mo.value}</span>
-          </div>
-          <input type="range" id="cc74-slider" min="0" max="127" value="${mo.value}" ${isMO ? "" : "disabled"} />
-          <div class="row-between" style="margin-top:4px">
-            <button class="btn-mini ${mo.lfo_enabled ? "active" : ""}" id="btn-lfo-toggle" ${isMO ? "" : "disabled"}>LFO ${mo.lfo_enabled ? "ON" : "OFF"}</button>
-            <select id="lfo-shape" style="font-size:11px;padding:2px 4px" ${isMO ? "" : "disabled"}>
-              ${["sine", "triangle", "saw", "square", "random"].map((s) => `<option value="${s}" ${mo.lfo_shape === s ? "selected" : ""}>${s.toUpperCase()}</option>`).join("")}
-            </select>
-            <select id="lfo-bars" style="font-size:11px;padding:2px 4px" ${isMO ? "" : "disabled"}>
-              ${[0.25, 0.5, 1, 2, 4, 8].map((b) => `<option value="${b}" ${Number(mo.lfo_rate_bars) === b ? "selected" : ""}>${b} BAR</option>`).join("")}
-            </select>
-          </div>
-          <div class="row-between" style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-dim)">
-            <span>LFO DEPTH</span>
-            <input type="range" id="lfo-depth" min="0" max="64" value="${mo.lfo_depth}" style="width:140px" ${isMO ? "" : "disabled"} />
-            <span>${mo.lfo_depth}</span>
-          </div>
-          <div class="tip-note">
-            CC 74 is additive with the physical Cutoff knob on TD-3-MO. Set physical Cutoff low (~9 o'clock) for maximum sweep range.
-          </div>
-        </div>
-      </div>
-
       <div>
         <div class="side-section-title">
           <span>ANALOG PATCH RECALL</span>
@@ -1077,15 +1074,15 @@ export class SequencerView {
         <div class="cfg-grid" style="margin-top:8px">
           <div class="field">
             <label>MUFFLER</label>
-            <select id="patch-muffler">
-              ${["off", "soft", "hard"].map((v) => `<option value="${v}" ${patch.muffler === v ? "selected" : ""}>${v.toUpperCase()}</option>`).join("")}
-            </select>
+            <div class="segmented" id="patch-muffler">
+              ${["off", "soft", "hard"].map((v) => `<button class="seg-btn ${(patch.muffler || "off") === v ? "active" : ""}" data-muffler="${v}">${v.toUpperCase()}</button>`).join("")}
+            </div>
           </div>
           <div class="field">
             <label>ACCENT SWEEP</label>
-            <select id="patch-asweep">
-              ${["normal", "high", "low"].map((v) => `<option value="${v}" ${patch.accent_sweep === v ? "selected" : ""}>${v.toUpperCase()}</option>`).join("")}
-            </select>
+            <div class="segmented" id="patch-asweep">
+              ${["low", "normal", "high"].map((v) => `<button class="seg-btn ${(patch.accent_sweep || "normal") === v ? "active" : ""}" data-asweep="${v}">${v === "normal" ? "NORM" : v.toUpperCase()}</button>`).join("")}
+            </div>
           </div>
         </div>
 
@@ -1095,25 +1092,6 @@ export class SequencerView {
         </div>
       </div>
     `;
-
-    // Bind CC74 & LFO
-    const ccSlider = drawer.querySelector("#cc74-slider");
-    ccSlider?.addEventListener("input", (e) => {
-      const val = Number(e.target.value);
-      drawer.querySelector("#cc74-val-label").textContent = String(val);
-      this.app.sendCC74Fast(val);
-    });
-    const sendLfo = async (patchObj) => {
-      const res = await this.app.api("/api/hardware/lfo", { method: "POST", body: JSON.stringify(patchObj) });
-      if (res && res.mo_cc74) {
-        this.app.state.status.mo_cc74 = res.mo_cc74;
-        this._renderSideDrawer(this.app.getActivePattern());
-      }
-    };
-    drawer.querySelector("#btn-lfo-toggle")?.addEventListener("click", () => sendLfo({ enabled: !mo.lfo_enabled }));
-    drawer.querySelector("#lfo-shape")?.addEventListener("change", (e) => sendLfo({ shape: e.target.value }));
-    drawer.querySelector("#lfo-bars")?.addEventListener("change", (e) => sendLfo({ rate_bars: Number(e.target.value) }));
-    drawer.querySelector("#lfo-depth")?.addEventListener("change", (e) => sendLfo({ depth: Number(e.target.value) }));
 
     // Bind Patch switches & rotary knobs
     const updatePatchKey = (k, v, commitNow = true) => {
@@ -1130,8 +1108,8 @@ export class SequencerView {
     });
     drawer.querySelector("#btn-patch-sub")?.addEventListener("click", () => updatePatchKey("sub_osc_on", !patch.sub_osc_on));
     drawer.querySelector("#btn-patch-dist")?.addEventListener("click", () => updatePatchKey("distortion_on", !patch.distortion_on));
-    drawer.querySelector("#patch-muffler")?.addEventListener("change", (e) => updatePatchKey("muffler", e.target.value));
-    drawer.querySelector("#patch-asweep")?.addEventListener("change", (e) => updatePatchKey("accent_sweep", e.target.value));
+    drawer.querySelectorAll("[data-muffler]").forEach((b) => b.addEventListener("click", () => updatePatchKey("muffler", b.dataset.muffler)));
+    drawer.querySelectorAll("[data-asweep]").forEach((b) => b.addEventListener("click", () => updatePatchKey("accent_sweep", b.dataset.asweep)));
     drawer.querySelector("#patch-notes")?.addEventListener("change", (e) => updatePatchKey("notes", e.target.value));
 
     drawer.querySelectorAll("[data-knob]").forEach((cell) => {
@@ -1162,5 +1140,6 @@ export class SequencerView {
         window.addEventListener("pointerup", onUp);
       });
     });
+    this.modRack.sync(); // marks the knobs an LFO is moving
   }
 }

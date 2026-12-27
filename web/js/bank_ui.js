@@ -89,7 +89,7 @@ export class BankExplorerView {
         <div class="bank-scroll">
           ${groupsToShow
             .map((g) => {
-              const renderSection = (secLetter, baseOffset) => {
+              const renderSection = (secLetter) => {
                 const cells = [];
                 for (let i = 0; i < 8; i++) {
                   const sid = `${g + 1}${secLetter}${i + 1}`;
@@ -126,16 +126,18 @@ export class BankExplorerView {
                 `;
               };
 
+              const used = Object.values(bank.patterns).filter((p) => p.group === g && !p.empty).length;
               return `
                 <div class="bank-group-card">
                   <div class="bank-group-header">
-                    <span class="bank-group-title">GROUP ${g + 1} · BANK ${g + 1}A1–${g + 1}B8</span>
-                    <div class="row">
-                      <button class="btn-mini" data-push-group="${g}">↑ PUSH GROUP ${g + 1}</button>
-                    </div>
+                    <span class="bank-group-title">GROUP ${g + 1}</span>
+                    <span class="bank-group-count">${used} / 16<br />used</span>
+                    <button class="btn-mini" data-push-group="${g}">↑ PUSH</button>
                   </div>
-                  ${renderSection("A", 0)}
-                  ${renderSection("B", 8)}
+                  <div class="bank-group-rows">
+                    ${renderSection("A")}
+                    ${renderSection("B")}
+                  </div>
                 </div>
               `;
             })

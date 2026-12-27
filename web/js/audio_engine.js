@@ -45,6 +45,7 @@ export class AcidAudioEngine {
       soft_attack: 0,
     };
     this.cc74Offset = 0; // -0.5..+0.5 normalized filter modulation
+    this.mod = {}; // LIVE MOD offsets: pitch (semitones), resonance / env_mod / decay (knob points)
     this.drumMode = "kick";
     this.drumVolume = 0.55;
     this.noiseBuf = null;
@@ -146,7 +147,38 @@ export class AcidAudioEngine {
   setCC74(ccVal) {
     // Map 0..127 -> centered offset for filter cutoff modulation
     this.cc74Offset = (ccVal - 64) / 127;
-    if (this.ctx) this._applyPatchParams();
+    if (this.ctx) this._applyMod();
+  }
+
+  /** LIVE MOD: current cutoff (0..127) and offsets of the other continuous targets. */
+  setMod(cutoff, offsets = {}) {
+    this.cc74Offset = (cutoff - 64) / 127;
+    this.mod = offsets;
+    if (this.ctx) this._applyMod();
+  }
+
+  /** Knob value 0..1 with its LIVE MOD offset. */
+  _knob(name, fallback) {
+    return Math.max(0, Math.min(100, (this.patch[name] ?? fallback) + (this.mod[name] || 0))) / 100;
+  }
+
+  /** Everything that may move while a note sounds. Smooth and cheap: called up to 60×/s. */
+  _applyMod() {
+    const t = this.ctx.currentTime;
+    // The filter's detune (in cents) moves the cutoff on top of the running envelope.
+    // One full cutoff turn is a factor of 65 (see triggerStep).
+    const cents = 1200 * Math.log2(65) * this.cc74Offset;
+    this.vcf1.detune.setTargetAtTime(cents, t, 0.01);
+    this.vcf2.detune.setTargetAtTime(cents, t, 0.01);
+    const bend = (this.mod.pitch || 0) * 100;
+    this.osc.detune.setTargetAtTime(bend, t, 0.006);
+    this.subOsc.detune.setTargetAtTime(bend, t, 0.006);
+
+    const reso = this._knob("resonance", 65);
+    this.vcf1.Q.setTargetAtTime(0.9 + reso * 14.5, t, 0.015);
+    this.vcf2.Q.setTargetAtTime(0.7 + reso * 6.5, t, 0.015);
+    // Authentic 303 resonance bass compensation
+    this.hpf.frequency.setTargetAtTime(28 + reso * 58, t, 0.02);
   }
 
   setDrumMode(mode) {
@@ -166,13 +198,7 @@ export class AcidAudioEngine {
     const subAmt = this.patch.sub_osc_on ? (this.patch.sub_osc_level / 100) * 0.55 : 0.0;
     this.subGain.gain.setTargetAtTime(subAmt, t, 0.015);
 
-    const reso = (this.patch.resonance ?? 65) / 100;
-    const q1 = 0.9 + reso * 14.5;
-    const q2 = 0.7 + reso * 6.5;
-    this.vcf1.Q.setTargetAtTime(q1, t, 0.015);
-    this.vcf2.Q.setTargetAtTime(q2, t, 0.015);
-    // Authentic 303 resonance bass compensation
-    this.hpf.frequency.setTargetAtTime(28 + reso * 58, t, 0.02);
+    this._applyMod();
 
     const drive = this.patch.distortion_on
       ? Math.max(this.patch.overdrive || 0, this.patch.distortion_drive || 40)
@@ -259,11 +285,11 @@ export class AcidAudioEngine {
     this.lastFreq = freq;
 
     // Filter cutoff + Envelope Mod + 303 Accent Capacitor boost
-    const cutoffNorm = Math.max(0.02, Math.min(0.98, (this.patch.cutoff ?? 42) / 100 + this.cc74Offset));
+    const cutoffNorm = Math.max(0.02, Math.min(0.98, (this.patch.cutoff ?? 42) / 100)); // CC 74 / LFO: see _applyMod
     const baseHz = 75 * Math.pow(65, cutoffNorm);
-    const envModNorm = (this.patch.env_mod ?? 58) / 100;
+    const envModNorm = this._knob("env_mod", 58);
     const accKnob = (this.patch.accent ?? 70) / 100;
-    const decayNorm = (this.patch.decay ?? 45) / 100;
+    const decayNorm = this._knob("decay", 45);
 
     if (ev.accent) {
       this.accentCharge = Math.min(1.65, this.accentCharge + 0.85 * accKnob + 0.25);
@@ -290,7 +316,7 @@ export class AcidAudioEngine {
     }
 
     if (!ev.slide) {
-      const gateEnd = t + dur * (ev.accent ? 0.66 : 0.54);
+      const gateEnd = t + dur * (ev.gate_ratio ?? (ev.accent ? 0.66 : 0.54));
       this.vca.gain.setTargetAtTime(0.0001, gateEnd, 0.015);
       this.activeGate = false;
     } else {

@@ -74,14 +74,29 @@ Server options (`python -m acid303.server --help`):
   - `HW 4B8` (**Hardware Scratch-Slot Audition**): Auto-backs up, writes the active pattern to scratch slot `4B8`, and drives the TD-3's internal analog sequencer via MIDI Clock for 100% authentic internal hardware timing.
 - **Built-in 909 Drum Accompaniment** (`OFF | KICK | HOUSE | TECHNO | ELECTRO | BREAK`) right in the transport bar.
 - **Pattern Transforms & Performance**: Shift Left/Right, Independent Lane Rotation (Pitch / Gate / Accent / Slide), Polyrhythm Unroll (`5/4`), Reverse, Invert, Transpose, Quantize, Mutate 25%, Lane Randomize, A/B Compare, Undo/Redo, 4 Quick Scratchpad Stash slots (`S1–S4`), and **Live Pattern Chain** queue.
-- **TD-3-MO Filter Control (CC 74) & Analog Patch Recall Drawer**: Rate-limited CC 74 cutoff fader, tempo-synced LFO (`Sine / Tri / Saw / Square / Random`, `0.25–8 bars`), and per-pattern rotary SVG **Analog Patch Sheet** (synced live to the WebAudio 303 synth).
+- **Pattern Rack**: all 64 slots as thumbnails above the piano roll. Click to switch, `Shift` + click to queue in the live chain; the rack shows what is empty, playing, queued or not yet written to the TD-3.
+- **Analog Patch Sheet**: per-pattern knob positions and notes, heard live on the WebAudio 303 synth.
 
-### 3. Researched Acid Sequence Generator (`ACID GEN`)
+### 3. Live Modulation (`LIVE MOD`)
+Two LFOs in time with the tempo, for live playing. Every choice is a button, the waves move on screen, and nine presets (`WOBBLE`, `BUILD-UP`, `SIREN`, `OCTAVES`...) set everything in one click. `HOLD` plays the effect only while you press it.
+- **6 shapes** (sine, triangle, ramp, saw, square, random), **8 speeds** (1/16 of a bar to 8 bars) and a depth slider.
+- **8 targets**. Each button says where you hear it with the current machine and output mode:
+
+| Target | TD-3-MO | TD-3 | Built-in synth |
+|---|---|---|---|
+| Cutoff (CC 74) | yes | no | yes |
+| Pitch (pitch bend, within the bend range set in the TD-3) | yes | yes | yes |
+| Accent, note length, octave (`MIDI` / `BOTH` output) | yes | yes | yes |
+| Resonance, env mod, decay | no | no | yes |
+
+The TD-3 has no MIDI control for resonance, envelope or decay: turn those knobs by hand. Pitch bend has been tested with the simulator only, not yet on a real unit.
+
+### 4. Researched Acid Sequence Generator (`ACID GEN`)
 - **12 Authentic Genre Presets**: Acid House (87 Chicago), Acid Techno (90s London), Deep / Hypnotic Techno (polymetric odd lengths 7–15), Psytrance Rolling (`K-b-b-b` kick pocket), Goa / Forest Acid, Detroit Electro, Hard Techno / Schranz, Minimal / Microhouse, Acid Trance, Rave / Breakbeat Acid, Dub Techno, and EBM / Industrial.
 - **14 Curated Scales** + constrained 3–5 note motif pooling + root anchoring + 303 Accent Capacitor pairing + Octave Whip & Liquid Dive slide micro-motifs + Euclidean rhythm seeding + Locked-Step preservation.
 - **`⚡ FILL 8× ARC`**: Generates 8 cohesive live-set variations (`Intro → Core → Accent Lift → Liquid Slides → Octave Peak → Rotated Twist → Tension Break → Climax Fill`) from a single musical seed across an entire section (`A1–A8` or `B1–B8`).
 
-### 4. Full Machine Backup & Snapshot Vault (`VAULT`)
+### 5. Full Machine Backup & Snapshot Vault (`VAULT`)
 - Automatically archives every Hardware Dump, Pre-Push, Pre-Restore, and Manual Snapshot.
 - **Portable `.303bak` Files**: Interchange full-machine backups (64 patterns + hardware SysEx config + analog patch recall notes) seamlessly between the Desktop Edition and the Static Web Edition.
 - **64-Slot Visual Diff & Direct Audition**: Inspect any historical backup, see exactly which slots changed vs current memory, **audition patterns directly from an old backup** without overwriting your bank, and selectively restore **Picked Slots**, **a Single Group**, or perform a **Full Machine Rollback + Hardware Push**.
@@ -95,6 +110,7 @@ Server options (`python -m acid303.server --help`):
 | `Space` | Play / Stop |
 | `G` | Generate Acid Pattern (honors locked steps) |
 | `A` | Toggle A/B Compare (Original vs Working Edit) |
+| `L` / `Shift + L` | Switch LFO 1 / LFO 2 on or off |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (`Ctrl + Shift + Z` also redoes) |
 | `←` / `→` (or `[` / `]`) | Shift pattern Left / Right |
 | `↑` / `↓` | Transpose ±1 semitone (`Shift + ↑/↓` = ±1 octave) |
@@ -132,9 +148,10 @@ All SysEx transfers run over **USB MIDI** using header `F0 00 20 32 00 01 0A ...
 
 | Path | What it is |
 |---|---|
-| `acid303/` | Desktop server (Python): FastAPI app (`server.py`), USB MIDI engine + simulator (`midi_engine.py`), SysEx / `.seq` / `.syx` / `.mid` codecs (`sysex.py`), pattern generator (`generator.py`), SQLite backup vault (`vault.py`), data model (`models.py`). |
+| `acid303/` | Desktop server (Python): FastAPI app (`server.py`), USB MIDI engine + simulator (`midi_engine.py`), LFO maths (`modulation.py`), SysEx / `.seq` / `.syx` / `.mid` codecs (`sysex.py`), pattern generator (`generator.py`), SQLite backup vault (`vault.py`), data model (`models.py`). |
 | `frontend/` | Desktop user interface (HTML/CSS/JS served by the server). |
 | `web/` | Standalone web edition: same interface, plus JavaScript ports of the MIDI engine, codecs, generator and vault (`local_backend.js`, `webmidi_engine.js`, `sysex_codec.js`, `acid_gen.js`, `web_vault.js`, `clock_worker.js`). |
+| `frontend/js/mod_ui.js`, `mod_core.js` | LIVE MOD rack and its LFO maths (shared by both editions; `mod_core.js` is the twin of `acid303/modulation.py`). |
 | `frontend/js/help_text.js` | Tooltip text for every control, quick guide and shortcuts (shared by both editions). |
 | `scripts/sync_web.py` | Copies the UI files shared by both editions from `frontend/` to `web/`. |
 | `tests/` | Python tests (`pytest`) and web-module tests (`node tests/test_web_modules.mjs`). |

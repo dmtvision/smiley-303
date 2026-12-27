@@ -27,17 +27,12 @@ export const HELP_TEXT = {
   "#link-github": "Source code, documentation and bug reports on GitHub (opens a new tab).",
 
   // ---- Sequencer: slot selection & pattern header -----------------------------
-  ".qs-btn[data-g]": "Group (1-4) of the slot being edited.",
-  ".qs-btn[data-sec]": "Section A or B of the slot being edited.",
-  ".qs-btn[data-num]": "Pattern number (1-8) in the current group and section. Keyboard: 1-8 (no Shift needed on AZERTY).",
   "#seq-pat-name": "Name of this pattern (stored in the app and in backups; the TD-3 itself has no pattern names).",
   "#seq-len-select": "Pattern length in steps (1-16).",
   "#seq-export-select": "Download this pattern as a file: .seq (Behringer SynthTribe), .syx (raw SysEx) or .mid (standard MIDI file).",
 
   // ---- Acid generator ----------------------------------------------------------
-  "#gen-genre": "Musical style used by GENERATE. Each style has its own rhythm, accent and slide habits.",
-  "#gen-root": "Root note (key) of the generated line. Also used by QUANT and MUTATE.",
-  "#gen-scale": "Scale the generated notes are taken from. Also used by QUANT and MUTATE.",
+  "#gen-root button": "Root note (key) of the generated line. Also used by QUANT and MUTATE.",
   "#gen-chaos": "How far the generator strays from the genre's typical line: low = tight and repetitive, high = wild.",
   "#btn-gen-tune": "Show or hide fine controls (density, accents, slides, octave jumps...) that override the genre defaults.",
   "#tr-density": "Share of steps that play a note (the rest are rests).",
@@ -61,7 +56,7 @@ export const HELP_TEXT = {
   '[data-tx="invert"]': "Invert: mirror the melody (high notes become low and vice versa).",
   '[data-tx="quantize"]': "Quantize: move every note to the nearest note of the generator's key and scale.",
   '[data-tx="mutate"]': "Mutate: randomly change about 25% of the unlocked steps, staying in the generator's key and scale.",
-  "#tx-lane-select": "Which part of the pattern ROT and RND act on: pitch, gate (note/tie/rest), accent, slide or octave.",
+  "#tx-lane-select button": "Which part of the pattern ROT and RND act on: pitch, gate (note/tie/rest), accent, slide or octave.",
   "#btn-clear-pat": "Turn every unlocked step into a rest (undo with Ctrl+Z).",
 
   // ---- Live chain ----------------------------------------------------------------
@@ -69,18 +64,18 @@ export const HELP_TEXT = {
   "#btn-chain-add-sec": "Add the 8 patterns of the current section to the live chain.",
   "#btn-chain-clear": "Empty the live chain: playback loops on the slot being edited again.",
 
-  // ---- Side drawer: TD-3-MO filter & analog patch notes ---------------------------
-  "#cc74-slider": "TD-3-MO only: moves the filter cutoff over MIDI (CC 74), added to the physical Cutoff knob.",
-  "#btn-lfo-toggle": "TD-3-MO only: automatically sweep the cutoff (CC 74) in time with the tempo.",
-  "#lfo-shape": "Shape of the automatic cutoff sweep.",
-  "#lfo-bars": "Length of one sweep cycle, in bars.",
-  "#lfo-depth": "How far the automatic sweep moves the cutoff.",
+  // ---- Side drawer: LIVE MOD & analog patch notes ----------------------------------
+  "#cc74-slider": "Filter cutoff (CC 74): on the hardware, TD-3-MO only, added to its Cutoff knob (set that one low for the widest sweep). A cutoff LFO moves around this value.",
+  '[data-lfo="0"] .mod-power': "Switch LFO 1 on or off (L).",
+  '[data-lfo="1"] .mod-power': "Switch LFO 2 on or off (Shift+L).",
+  ".mod-hold": "Switch this LFO only while you hold the button (on, or off if it was on).",
+  ".mod-slider": "How strong the movement is.",
   '#patch-wave-seg [data-wave="saw"]': "Note for this pattern: sawtooth waveform. Also sets the software synth.",
   '#patch-wave-seg [data-wave="square"]': "Note for this pattern: square waveform. Also sets the software synth.",
   "#btn-patch-sub": "Note for this pattern: sub-oscillator on/off (modded units). Also sets the software synth.",
   "#btn-patch-dist": "Note for this pattern: distortion on/off. Also sets the software synth.",
-  "#patch-muffler": "Note for this pattern: muffler setting (modded units).",
-  "#patch-asweep": "Note for this pattern: accent sweep setting (modded units).",
+  "#patch-muffler button": "Note for this pattern: muffler setting (modded units).",
+  "#patch-asweep button": "Note for this pattern: accent sweep setting (modded units).",
   "#patch-notes": "Free notes for this pattern (knob positions, performance tips). Saved in backups.",
 
   // ---- Bank 64 -------------------------------------------------------------------
@@ -159,7 +154,8 @@ export function installHelpText(root = document.body) {
 
 /** Short guide shown by the "?" button. Plain text lines; rendered escaped. */
 export const QUICK_GUIDE = [
-  ["SEQUENCER", "Edit one pattern. Click or drag in the piano roll to place notes, right-click for a rest. Use ACID GEN to create a line, TRANSFORM to reshape it."],
+  ["SEQUENCER", "Edit one pattern. Click or drag in the piano roll to place notes, right-click for a rest. Use ACID GEN to create a line, TRANSFORM to reshape it. All 64 patterns are at the top: click one to switch, Shift+click to queue it in the live chain."],
+  ["LIVE MOD", "Two LFOs in time with the tempo (right-hand panel). Pick a preset, or choose what moves, the shape, the speed and the depth. HOLD plays the effect only while you press. Each target says where you hear it: TD-3, or only the app's own synth."],
   ["BANK 64", "All 64 slots of the TD-3. Pull them from the machine, rearrange them, then push them back."],
   ["VAULT", "Every pull, push and import is backed up automatically. Pick an old backup to compare, listen and restore."],
   ["Device pill (top left)", "Connect to the TD-3 over USB or use the simulator; machine settings and MIDI monitor."],
@@ -171,6 +167,7 @@ export const SHORTCUTS = [
   ["Space", "Play / Stop"],
   ["G", "Generate a new acid line (locked steps are kept)"],
   ["A", "A/B compare: original vs. your edit"],
+  ["L / Shift+L", "Switch LFO 1 / LFO 2 on or off"],
   ["Ctrl+Z / Ctrl+Y", "Undo / Redo (Ctrl+Shift+Z also redoes)"],
   ["← / →", "Shift the pattern one step left / right"],
   ["↑ / ↓", "Transpose ±1 semitone (Shift: ±1 octave)"],

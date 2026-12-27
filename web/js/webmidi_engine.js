@@ -3,7 +3,7 @@
  * - Uses navigator.requestMIDIAccess({ sysex: true }) in Chrome / Edge / Opera over HTTPS or localhost.
  * - Gracefully falls back to Virtual TD-3-MO Simulator when WebMIDI is unavailable or no TD-3 is attached.
  * - Lookahead scheduler with Slide overlap (Note-On before Note-Off), Tie sustain,
- *   dynamic Accent velocity from hardware threshold (0x11), MIDI Clock 24PPQ, and CC 74 + synced LFO.
+ *   dynamic Accent velocity from hardware threshold (0x11), MIDI Clock 24PPQ, and LIVE MOD (mod_core.js).
  */
 
 import { generatePattern, generateVariationArc } from "./acid_gen.js";
@@ -29,6 +29,7 @@ import {
   parseProductNameSysEx,
   sanitizePattern,
 } from "./sysex_codec.js";
+import { applyToStep, cleanLfo, continuousMods, defaultLfos } from "./mod_core.js";
 import { sanitizeBank } from "./web_vault.js";
 
 export function buildStarterBank() {
@@ -161,13 +162,28 @@ export class WebMidiEngine {
     this._nextStepTime = 0;
     this._stepCounter = 0;
 
-    // TD-3-MO CC 74 & LFO
-    this.cc74 = { value: 64, lfo_enabled: false, lfo_shape: "sine", lfo_rate_bars: 2, lfo_depth: 38, lfo_center: 64 };
-    this._cc74LastSent = -1;
-    this._cc74LastTime = 0;
-    this._lfoPhase = 0;
-    this._lfoSh = 0;
-    this._lfoTimer = setInterval(() => this._tickLfo(), 25);
+    // LIVE MOD: two LFOs (see mod_core.js) + the CC 74 cutoff they move around
+    this.lfos = defaultLfos();
+    this.cutoff = 64; // slider position (centre of a cutoff LFO)
+    this._cutoffLastSent = -1;
+    this._cutoffUsed = false; // never send CC 74 before the slider or an LFO is used
+    this._bendLastSent = 8192;
+    this._modActive = false;
+    this._modLastTick = 0;
+    // Song position in bars (4 beats) at a given time; 0 = the last PLAY.
+    this._modBars = 0;
+    this._modTime = performance.now();
+    this._stepBars = 0;
+    // While playing, the steady scheduler timer also ticks (see _schedulerTick).
+    this._modTimer = setInterval(() => this._tickMod(), 20);
+
+    // Page closed or reloaded: never leave the TD-3 with a held note or a bent pitch.
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", () => {
+        this.stop();
+        this._releaseMod();
+      });
+    }
 
     this.transferActive = false;
     this._cancelTransfer = false;
@@ -264,12 +280,13 @@ export class WebMidiEngine {
       current_step: this.currentStep,
       transfer_active: this.transferActive,
       config: { ...this.config },
-      mo_cc74: { ...this.cc74 },
+      mod: this.getMod(),
     };
   }
 
   async connect({ in_port = null, out_port = null, simulate = false, device_model = null } = {}) {
     this.stop();
+    this._releaseMod();
     this._unplugged = null;
     if (this.inPort) this.inPort.onmidimessage = null;
     this.inPort = null;
@@ -584,6 +601,7 @@ export class WebMidiEngine {
     if (this.playing) return;
     this.playing = true;
     this._stepCounter = 0;
+    this._stepBars = 0;
     this.chainIndex = 0;
     this._nextStepTime = performance.now();
     if (this.sendMidiClock) {
@@ -609,6 +627,7 @@ export class WebMidiEngine {
 
   _schedulerTick() {
     if (!this.playing) return;
+    this._tickMod();
     const now = performance.now();
     // After a long pause (computer asleep, page frozen), go on from now instead of
     // firing all the missed steps at once.
@@ -621,6 +640,9 @@ export class WebMidiEngine {
         ? baseStepMs * (stepIdx % 2 === 1 ? 2 * (1 - this.swing) : 2 * this.swing)
         : baseStepMs;
 
+      this._modBars = this._stepBars;
+      this._modTime = this._nextStepTime;
+      this._stepBars += (stepMs * this.bpm) / 240000;
       this._fireStep(pat, stepIdx, stepMs, this._nextStepTime);
 
       // Schedule 6 (or 4 for triplet) 24PPQ MIDI Clock pulses inside this step
@@ -647,6 +669,15 @@ export class WebMidiEngine {
     const nxt = pat.steps[(stepIdx + 1) % pat.length];
     this.currentStep = stepIdx;
 
+    // LIVE MOD on accents, note length and octave: read the waves in the middle of the step.
+    let { pitch, accent } = st;
+    let gateOffset = 0;
+    if (st.gate === "note") {
+      const middle = this._modBars + (stepMs * this.bpm) / 480000;
+      ({ pitch, accent, gate: gateOffset } = applyToStep(this.lfos, middle, st.pitch, st.accent));
+    }
+    const gateRatio = Math.max(0.1, Math.min(0.95, (accent ? 0.65 : 0.52) + gateOffset));
+
     this.onEvent({
       type: "step",
       step: stepIdx,
@@ -654,9 +685,10 @@ export class WebMidiEngine {
       chain_index: this.patternChain.length ? this.chainIndex : -1,
       length: pat.length,
       triplet: pat.triplet,
-      pitch: st.pitch,
+      pitch,
       gate: st.gate,
-      accent: st.accent,
+      accent,
+      gate_ratio: gateOffset ? gateRatio : null,
       slide: st.slide,
       prev_slide: prev.slide,
       step_dur: stepMs / 1000,
@@ -664,7 +696,7 @@ export class WebMidiEngine {
 
     if (this.outputMode !== "midi" && this.outputMode !== "both") return;
     const ch = this.config.midi_in_channel & 0x0f;
-    const note = Math.max(0, Math.min(127, st.pitch + this.liveMidiOffset));
+    const note = Math.max(0, Math.min(127, pitch + this.liveMidiOffset));
     const [accVel, normVel] = this._velocities();
 
     if (st.gate === "rest") {
@@ -682,7 +714,7 @@ export class WebMidiEngine {
       return;
     }
 
-    const vel = st.accent ? accVel : normVel;
+    const vel = accent ? accVel : normVel;
     const prevNote = this._soundingNote;
     if (prevNote !== null && prev.slide && prevNote === note) {
       // Slide into the same pitch: the key is already held, keep holding it. A second Note On
@@ -698,7 +730,7 @@ export class WebMidiEngine {
     this._soundingNote = note;
 
     if (!st.slide && nxt.gate !== "tie") {
-      const gateEnd = whenMs + stepMs * (st.accent ? 0.65 : 0.52);
+      const gateEnd = whenMs + stepMs * gateRatio;
       this._send([0x80 | ch, note, 0], gateEnd);
       this._soundingNote = null;
     }
@@ -715,46 +747,70 @@ export class WebMidiEngine {
     this._send([0x80 | ch, note, 0], now + durationMs);
   }
 
-  // ---------------- TD-3-MO CC 74 & Synced LFO ----------------
+  // ---------------- LIVE MOD: CC 74 filter cutoff (TD-3-MO) and the two LFOs ----------------
 
+  getMod() {
+    return { cutoff: this.cutoff, lfos: this.lfos.map((l) => ({ ...l })) };
+  }
+
+  /** Change some settings of LFO 1 and/or 2, e.g. [{}, { on: true, target: "pitch" }]. */
+  setMod(patches) {
+    const list = Array.isArray(patches) ? patches : [];
+    this.lfos = this.lfos.map((lfo, i) => cleanLfo(list[i], lfo));
+    return this.getMod();
+  }
+
+  /** Move the cutoff. The next tick sends it, or at once with `force`. */
   setCC74(val, force = false) {
-    const v = Math.max(0, Math.min(127, Math.round(Number(val) || 0)));
-    this.cc74.value = v;
-    this.cc74.lfo_center = v;
-    if (this.deviceModel !== "TD-3-MO") return v;
-    const now = performance.now();
-    if (force || (v !== this._cc74LastSent && now - this._cc74LastTime >= 24)) {
-      this._cc74LastSent = v;
-      this._cc74LastTime = now;
-      const ch = this.config.midi_in_channel & 0x0f;
-      this._send([0xb0 | ch, 74, v]);
-      this.onEvent({ type: "cc74", value: v });
+    this.cutoff = Math.max(0, Math.min(127, Math.round(Number(val) || 0)));
+    this._cutoffUsed = true;
+    if (force) this._sendCutoff(this.cutoff);
+    return this.cutoff;
+  }
+
+  _sendCutoff(value) {
+    const v = Math.max(0, Math.min(127, Math.round(value)));
+    if (v !== this._cutoffLastSent && this.deviceModel === "TD-3-MO") {
+      if (this._send([0xb0 | (this.config.midi_in_channel & 0x0f), 74, v])) this._cutoffLastSent = v;
     }
     return v;
   }
 
-  _tickLfo() {
-    if (!this.cc74.lfo_enabled || this.deviceModel !== "TD-3-MO") return;
-    const barMs = (60000 / this.bpm) * 4;
-    const cycleMs = Math.max(100, barMs * this.cc74.lfo_rate_bars);
-    const prev = this._lfoPhase;
-    this._lfoPhase = (this._lfoPhase + 25 / cycleMs) % 1;
-    let wave = 0;
-    if (this.cc74.lfo_shape === "sine") wave = Math.sin(this._lfoPhase * 2 * Math.PI);
-    else if (this.cc74.lfo_shape === "triangle") wave = 1 - 4 * Math.abs(this._lfoPhase - 0.5);
-    else if (this.cc74.lfo_shape === "saw") wave = 1 - 2 * this._lfoPhase;
-    else if (this.cc74.lfo_shape === "square") wave = this._lfoPhase < 0.5 ? 1 : -1;
-    else {
-      if (this._lfoPhase < prev) this._lfoSh = Math.random() * 2 - 1;
-      wave = this._lfoSh;
-    }
-    const v = Math.max(0, Math.min(127, Math.round(this.cc74.lfo_center + wave * this.cc74.lfo_depth)));
-    if (v !== this._cc74LastSent) {
-      this._cc74LastSent = v;
-      this.cc74.value = v;
-      const ch = this.config.midi_in_channel & 0x0f;
-      this._send([0xb0 | ch, 74, v]);
-      this.onEvent({ type: "cc74", value: v });
-    }
+  /** Pitch bend, limited to the bend range set in the TD-3 (0 = the TD-3 ignores bend). */
+  _sendBend(semitones) {
+    const range = this.config.pitch_bend_range ?? 2;
+    const offset = range > 0 ? Math.round((semitones / range) * 8191) : 0;
+    const v = 8192 + Math.max(-8191, Math.min(8191, offset));
+    if (v === this._bendLastSent) return;
+    if (this._send([0xe0 | (this.config.midi_in_channel & 0x0f), v & 0x7f, v >> 7])) this._bendLastSent = v;
+  }
+
+  /** Leave the TD-3 as it was: no pitch bend, cutoff back on the slider position. */
+  _releaseMod() {
+    this._sendBend(0);
+    if (this._cutoffUsed && this._cutoffLastSent >= 0) this._sendCutoff(this.cutoff);
+    // A machine connected next has received nothing yet.
+    this._cutoffLastSent = -1;
+    this._bendLastSent = 8192;
+  }
+
+  /** Move the continuous targets, playing or not. */
+  _tickMod() {
+    const now = performance.now();
+    // Nothing between the SysEx messages of a transfer.
+    if (this.transferActive || now - this._modLastTick < 15) return;
+    this._modLastTick = now;
+    // Re-anchor on every tick, so that a tempo change does not make the waves jump.
+    this._modBars += ((now - this._modTime) * this.bpm) / 240000;
+    this._modTime = now;
+    const offsets = continuousMods(this.lfos, this._modBars);
+    if ("cutoff" in offsets) this._cutoffUsed = true;
+    const target = Math.max(0, Math.min(127, Math.round(this.cutoff + (offsets.cutoff || 0))));
+    const cutoff = this._cutoffUsed ? this._sendCutoff(target) : target;
+    this._sendBend(offsets.pitch || 0);
+    const active = this.lfos.some((l) => l.on);
+    // One last event when the LFOs stop: back to zero.
+    if (active || this._modActive) this.onEvent({ type: "mod", bars: this._modBars, cutoff, offsets });
+    this._modActive = active;
   }
 }

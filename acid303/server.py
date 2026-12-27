@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .generator import (
     GENRES,
     generate_pattern,
@@ -310,12 +311,10 @@ class CC74Request(BaseModel):
     force: bool = False
 
 
-class LFORequest(BaseModel):
-    enabled: Optional[bool] = None
-    shape: Optional[str] = None
-    rate_bars: Optional[float] = None
-    depth: Optional[int] = None
-    center: Optional[int] = None
+class ModRequest(BaseModel):
+    """Changes for LFO 1 and LFO 2, in that order. Leave out what must not change."""
+
+    lfos: List[Dict[str, Any]] = Field(default_factory=list, max_length=2)
 
 
 class SnapshotCreateRequest(BaseModel):
@@ -371,7 +370,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         ctx.engine.shutdown()
         ctx.flush_pending_save()
 
-    app = FastAPI(title="SMILEY-303", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="SMILEY-303", version=__version__, lifespan=lifespan)
     app.state.ctx = ctx
 
     # --- Static Frontend ---
@@ -617,22 +616,15 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             "message": f"Pushed {req.slot_id} to scratch slot {req.scratch_slot}. Select {req.scratch_slot} on your TD-3 and set Clock=USB to hear authentic internal hardware playback.",
         }
 
-    # --- TD-3-MO CC 74 & LFO ---
+    # --- LIVE MOD: CC 74 cutoff & LFOs ---
     @app.post("/api/hardware/cc74")
     async def set_cc74(req: CC74Request):
         val = ctx.engine.set_mo_cc74(req.value, force=req.force)
         return {"value": val}
 
-    @app.post("/api/hardware/lfo")
-    async def set_lfo(req: LFORequest):
-        state = ctx.engine.set_mo_lfo(
-            enabled=req.enabled,
-            shape=req.shape,
-            rate_bars=req.rate_bars,
-            depth=req.depth,
-            center=req.center,
-        )
-        return {"mo_cc74": state}
+    @app.post("/api/mod")
+    async def set_mod(req: ModRequest):
+        return {"mod": ctx.engine.set_mod(req.lfos)}
 
     # --- Working Bank 64 CRUD ---
     @app.get("/api/bank")
