@@ -900,7 +900,7 @@ class MidiEngine:
                     time.sleep(0.008)
                     continue
 
-                # Active playback: 24 PPQ MIDI clock = 6 pulses per 16th step (or 4 pulses per triplet 16th)
+                # Active playback: 24 PPQ MIDI clock = 6 pulses per 16th step (or 8 per triplet step, 3 steps per beat)
                 with self._lock:
                     pat = self._get_active_pattern_locked()
                     bpm = self._bpm
@@ -908,7 +908,7 @@ class MidiEngine:
                     send_clock = self._send_midi_clock
                     output_mode = self._output_mode
 
-                pulses_per_step = 4 if pat.triplet else 6
+                pulses_per_step = 8 if pat.triplet else 6
                 base_pulse_sec = 60.0 / (bpm * 24.0)
 
                 # Apply swing to odd 16th steps (only in straight mode)

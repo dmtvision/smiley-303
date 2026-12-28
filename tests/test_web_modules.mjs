@@ -205,6 +205,20 @@ for (const [lfos, bars, pitch, accent, [wantPitch, wantAccent, wantGate]] of mod
   assert.equal(sent.filter((b) => b[0] === 0xb0 && b[1] === 74).at(-1)[2], 80);
 }
 
+// MIDI clock is always 24 pulses per beat, whatever the pattern: a triplet step lasts 8 of them.
+for (const [triplet, stepsPerBeat] of [[false, 4], [true, 3]]) {
+  const eng = new WebMidiEngine(() => {});
+  clearInterval(eng._modTimer);
+  const clocks = [];
+  eng.outPort = { send: (bytes, when) => bytes[0] === 0xf8 && clocks.push(when) };
+  Object.assign(eng, { simulated: false, outputMode: "synth", sendMidiClock: true, playing: true, bpm: 120 });
+  eng.livePattern = sanitizePattern({ length: 12, triplet, steps: testPat.steps });
+  eng._nextStepTime = performance.now();
+  eng._schedulerTick();
+  assert.equal(clocks.length, 24 / stepsPerBeat);
+  near(clocks[1] - clocks[0], 500 / 24, "time between two clock pulses");
+}
+
 // Nothing the user made may be lost silently (same rules as tests/test_safety.py).
 const backend = new LocalWebBackend(() => {});
 await backend.init();

@@ -645,9 +645,9 @@ export class WebMidiEngine {
       this._stepBars += (stepMs * this.bpm) / 240000;
       this._fireStep(pat, stepIdx, stepMs, this._nextStepTime);
 
-      // Schedule 6 (or 4 for triplet) 24PPQ MIDI Clock pulses inside this step
+      // Schedule 6 (or 8 for triplet) 24PPQ MIDI Clock pulses inside this step
       if (this.sendMidiClock && !this.simulated && this.outPort) {
-        const pulses = pat.triplet ? 4 : 6;
+        const pulses = pat.triplet ? 8 : 6;
         const pInt = stepMs / pulses;
         for (let k = 0; k < pulses; k++) {
           this._send([0xf8], this._nextStepTime + k * pInt);

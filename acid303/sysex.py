@@ -432,7 +432,7 @@ def export_pattern_to_midi(
     if pattern.name:
         track.append(mido.MetaMessage("track_name", name=pattern.name, time=0))
 
-    step_ticks = 160 if pattern.triplet else 120  # 1/12 beat vs 1/4 beat (16th)
+    step_ticks = 160 if pattern.triplet else 120  # 1/3 beat vs 1/4 beat (16th)
     events: List[Tuple[int, int, mido.Message]] = []  # (abs_tick, order, msg)
 
     length = pattern.length

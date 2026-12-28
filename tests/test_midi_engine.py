@@ -111,3 +111,22 @@ def test_stop_releases_every_note_the_engine_turned_on():
     eng.stop_playback()
     offs = {m.note for m in port.sent if m.type == "note_off"}
     assert {40, 45} <= offs
+
+
+@pytest.mark.parametrize("triplet, steps_per_beat", [(False, 4), (True, 3)])
+def test_step_speed_and_midi_clock_follow_the_tempo(triplet, steps_per_beat):
+    # MIDI clock is always 24 pulses per beat, whatever the pattern: a triplet step lasts 8 of them.
+    steps_at = []
+    eng = MidiEngine(on_event=lambda e: steps_at.append(e["step_dur"]) if e["type"] == "step" else None)
+    port = FakePort()
+    eng._out_port, eng.simulated = port, False
+    eng.set_transport_params(bpm=240, output_mode="synth", send_midi_clock=True)
+    eng.set_live_pattern(Pattern(length=12, triplet=triplet, steps=[Step() for _ in range(16)]))
+    eng.start_playback()
+    deadline = midi_engine.time.perf_counter() + 3
+    while len(steps_at) < 7 and midi_engine.time.perf_counter() < deadline:
+        midi_engine.time.sleep(0.002)
+    clocks = sum(m.type == "clock" for m in port.sent)
+    eng.shutdown()
+    assert steps_at[0] == pytest.approx(60 / 240 / steps_per_beat, abs=1e-3)
+    assert clocks == pytest.approx(6 * 24 / steps_per_beat, abs=3)
