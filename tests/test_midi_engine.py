@@ -7,6 +7,7 @@ import acid303.midi_engine as midi_engine
 from acid303.generator import generate_pattern
 from acid303.midi_engine import MidiEngine
 from acid303.models import Pattern, Step
+from acid303.sysex import build_put_pattern
 
 
 class _InlineThread:
@@ -130,3 +131,42 @@ def test_step_speed_and_midi_clock_follow_the_tempo(triplet, steps_per_beat):
     eng.shutdown()
     assert steps_at[0] == pytest.approx(60 / 240 / steps_per_beat, abs=1e-3)
     assert clocks == pytest.approx(6 * 24 / steps_per_beat, abs=3)
+
+
+class FakeTd3:
+    """Answers pattern requests and writes like the machine does."""
+
+    def __init__(self, refuse=False, forget=False):
+        self.memory, self.refuse, self.forget, self.engine = {}, refuse, forget, None
+
+    def send(self, msg):
+        if msg.type != "sysex":
+            return
+        d = list(msg.data)
+        if d[6] == 0x78:
+            if not self.refuse and not self.forget:
+                self.memory[(d[7], d[8])] = d
+            self.engine._sysex_rx_queue.put(d[:6] + [0x01, 0x00, int(self.refuse)])
+        elif d[6] == 0x77:
+            empty = build_put_pattern(Pattern(group=d[7], pattern=d[8], steps=[Step(gate="rest") for _ in range(16)]))
+            self.engine._sysex_rx_queue.put(self.memory.get((d[7], d[8]), empty))
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("trouble, message", [({}, None), ({"refuse": True}, "refused"), ({"forget": True}, "holds something else")])
+def test_a_write_counts_only_when_the_td3_really_holds_it(trouble, message):
+    eng, td3 = MidiEngine(), FakeTd3(**trouble)
+    td3.engine, eng._out_port, eng._in_port, eng.simulated = eng, td3, td3, False
+    pat = Pattern(group=1, pattern=2, steps=[Step(pitch=30, gate="note", slide=True), Step(gate="rest")] * 8)
+    try:
+        if message is None:
+            assert eng.push_slots([pat]) == 1
+            held = eng.read_device()
+            assert len(held) == 64 and held["2A3"].hardware_signature() == pat.hardware_signature()
+        else:
+            with pytest.raises(midi_engine.TransferError, match=message):
+                eng.push_slots([pat])
+    finally:
+        eng.shutdown()

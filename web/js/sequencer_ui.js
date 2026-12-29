@@ -79,38 +79,13 @@ export class SequencerView {
     if (includeSide) this._renderSideDrawer(pat);
   }
 
+  /** The card above the patterns: is this slot on the TD-3, and what will PLAY do (td3_link.js). */
   updateSyncBar(pat) {
     if (!this._built || !pat) return;
-    const bar = this.container.querySelector("#seq-sync-bar");
-    const loc = this.container.querySelector("#sync-slot-location");
-    const pill = this.container.querySelector("#sync-status-pill");
-    const writeBtn = this.container.querySelector("#btn-write-slot-now");
-    const autoBtn = this.container.querySelector("#btn-auto-write-hw");
-    if (!bar || !loc || !pill) return;
-
-    const sec = pat.pattern < 8 ? "A" : "B";
-    const num = (pat.pattern % 8) + 1;
-    const dev = this.app.state.status?.device_model || "TD-3";
-    loc.textContent = `EDITING ${pat.slot_id} · Group ${pat.group + 1} · Section ${sec} · Pattern ${num}`;
-
-    const hwSig = (this.app.state.hwSignatures || {})[pat.slot_id];
-    const isSynced = Boolean(hwSig && pat.signature && hwSig === pat.signature);
-    const isUnknown = !hwSig;
-
-    this.container.querySelector(`[data-rack="${pat.slot_id}"]`)?.classList.toggle("unsent", !isSynced && !isUnknown);
-    bar.classList.toggle("dirty", !isSynced && !isUnknown);
-    pill.className = "sync-pill " + (isSynced ? "synced" : isUnknown ? "unknown" : "dirty");
-    pill.textContent = isSynced
-      ? `● SYNCED WITH ${dev}`
-      : isUnknown
-        ? `○ LOCAL DRAFT (CLICK READ/WRITE TO SYNC ${dev})`
-        : `● EDITED LOCALLY — NOT WRITTEN TO ${dev} YET`;
-
-    if (writeBtn) writeBtn.textContent = `↑ WRITE ${pat.slot_id} TO ${dev}`;
-    if (autoBtn) {
-      autoBtn.classList.toggle("active", Boolean(this.app.state.autoWriteHw));
-      autoBtn.textContent = this.app.state.autoWriteHw ? "AUTO-WRITE: ON" : "AUTO-WRITE: OFF";
-    }
+    const card = this.container.querySelector("#seq-sync-bar");
+    const html = this.app.link.cardHTML(pat.slot_id);
+    if (card._html !== html) card.innerHTML = card._html = html;
+    this._markRack();
   }
 
   setPlayingStep(stepIdx) {
@@ -154,18 +129,8 @@ export class SequencerView {
     this.container.innerHTML = `
       <div class="seq-layout">
         <div class="seq-main">
-          <!-- 0. Unmistakable Active Slot & Hardware Write/Sync Status Bar -->
-          <div class="sync-bar" id="seq-sync-bar">
-            <div class="row" style="gap:10px">
-              <strong id="sync-slot-location" style="font-family:var(--font-mono);font-size:12px">EDITING 1A1</strong>
-              <span class="sync-pill unknown" id="sync-status-pill">○ LOCAL DRAFT</span>
-            </div>
-            <div class="row" style="gap:6px">
-              <button class="btn-mini" id="btn-read-slot-now" title="Read this slot directly from your TD-3 hardware">↓ READ SLOT</button>
-              <button class="btn-mini btn-acid" id="btn-write-slot-now" title="Write this slot immediately to your TD-3 flash memory">↑ WRITE TO TD-3</button>
-              <button class="btn-mini" id="btn-auto-write-hw" title="When ON, every edit automatically writes this slot to your TD-3">AUTO-WRITE: OFF</button>
-            </div>
-          </div>
+          <!-- 0. This slot and the TD-3: written or not, and what PLAY does -->
+          <div class="sync-bar" id="seq-sync-bar"></div>
 
           <!-- 1a. Pattern rack: all 64 slots in sight -->
           <div class="panel pat-rack" id="pat-rack"></div>
@@ -191,8 +156,7 @@ export class SequencerView {
               <div class="quick-slot-strip" title="Scratchpad Stash: Click to recall, Shift+Click to stash current pattern">
                 ${[0, 1, 2, 3].map((i) => `<button class="qs-btn" data-stash="${i}">S${i + 1}</button>`).join("")}
               </div>
-              <button class="btn-mini btn-acid" id="btn-push-slot" title="Write this pattern to TD-3 hardware">PUSH SLOT</button>
-              <button class="btn-mini btn-cyan" id="btn-hw-scratch" title="Push to safe scratch slot 4B8 and play on TD-3 internal sequencer">HW 4B8</button>
+              <button class="btn-mini btn-cyan" id="btn-hw-scratch" title="Copy this pattern to slot 4B8 of the TD-3 and play it with the TD-3's own sequencer (select 4B8 on the machine, clock on USB). PLAY does not need this.">HW 4B8</button>
               <select id="seq-export-select" style="width:88px;font-family:var(--font-mono);font-size:11px;padding:3px 6px">
                 <option value="">EXPORT ▾</option>
                 <option value="seq">SynthTribe .seq</option>
@@ -385,38 +349,12 @@ export class SequencerView {
       });
     });
 
-    q("#btn-read-slot-now").addEventListener("click", () => {
-      this.app.pullSingleSlotFromHardware(this.app.state.activeSlot);
-    });
-    q("#btn-write-slot-now").addEventListener("click", () => {
-      this.app.writeSingleSlotToHardware(this.app.state.activeSlot);
-    });
-    q("#btn-auto-write-hw").addEventListener("click", () => {
-      this.app.state.autoWriteHw = !this.app.state.autoWriteHw;
-      this.updateSyncBar(this.app.getActivePattern());
-      this.app.toast(
-        this.app.state.autoWriteHw
-          ? "AUTO-WRITE ON: Every step edit will automatically sync to your TD-3 slot."
-          : "AUTO-WRITE OFF: Edits stay local until you click WRITE TO TD-3."
-      );
+    q("#seq-sync-bar").addEventListener("click", (e) => {
+      const act = e.target.closest("[data-link]")?.dataset.link;
+      if (act) this.app.link.onAction(act);
     });
 
-    q("#btn-push-slot").addEventListener("click", () => {
-      this.app.writeSingleSlotToHardware(this.app.state.activeSlot);
-    });
-
-    q("#btn-hw-scratch").addEventListener("click", async () => {
-      await this.app.flushEdits();
-      const res = await this.app.api("/api/hardware/audition-scratch", {
-        method: "POST",
-        body: JSON.stringify({ slot_id: this.app.state.activeSlot, scratch_slot: "4B8", start_clock: true }),
-      });
-      if (res) {
-        this.app.state.status = res.status;
-        this.app.syncTopbar();
-        this.app.toast(res.message);
-      }
-    });
+    q("#btn-hw-scratch").addEventListener("click", () => this.app.link.playOnScratch());
 
     q("#seq-export-select").addEventListener("change", (e) => {
       const fmt = e.target.value;
@@ -658,7 +596,9 @@ export class SequencerView {
     const row = (g) =>
       `<span class="rack-group">G${g + 1}</span>` +
       ["A", "B"].map((sec) => `<div class="rack-section">${[1, 2, 3, 4, 5, 6, 7, 8].map((n) => tile(`${g + 1}${sec}${n}`)).join("")}</div>`).join("");
-    this.container.querySelector("#pat-rack").innerHTML = [0, 1, 2, 3].map(row).join("");
+    this.container.querySelector("#pat-rack").innerHTML =
+      [0, 1, 2, 3].map(row).join("") +
+      `<div class="rack-legend"><span class="rack-key"><i class="on"></i>written on the TD-3</span><span class="rack-key"><i class="off"></i>not written</span><span><i class="play"></i>playing</span><span class="rack-none">Connect your TD-3 to see which patterns are written on it.</span><span class="rack-tip">Click: edit and play · Shift+click: add to the live chain</span></div>`;
     this._markRack();
   }
 
@@ -671,23 +611,25 @@ export class SequencerView {
 
   /** Which slots are edited, empty, not yet on the TD-3, queued in the chain, playing. */
   _markRack() {
+    this.container.querySelector("#pat-rack").classList.toggle("no-td3", !this.app.link.real);
     const { bank, activeSlot, chain, activeChainIndex, status } = this.app.state;
-    const hw = this.app.state.hwSignatures || {};
     const playing = status?.playing ? (chain.length ? chain[activeChainIndex] : activeSlot) : null;
     this.container.querySelectorAll("[data-rack]").forEach((el) => {
       const sid = el.dataset.rack;
       const p = bank.patterns[sid];
       const empty = !p.steps.slice(0, p.length).some((st) => st.gate !== "rest");
-      const unsent = Boolean(hw[sid] && p.signature && hw[sid] !== p.signature);
+      const written = this.app.link.isWritten(sid);
+      const unsent = this.app.link.isUnsent(sid);
       const queued = chain.map((id, i) => (id === sid ? i + 1 : 0)).filter(Boolean);
       el.classList.toggle("active", sid === activeSlot);
       el.classList.toggle("empty", empty);
       el.classList.toggle("unsent", unsent);
+      el.classList.toggle("written", written && !empty);
       el.classList.toggle("playing", sid === playing);
       el.querySelector(".rack-chain").textContent = queued.length > 2 ? `${queued[0]}…` : queued.join(" ");
       el.title =
         `${sid} · ${empty ? "empty" : `${p.name || p.genre || "untitled"} · ${p.length} steps${p.triplet ? " · triplet" : ""}`}` +
-        (unsent ? " · not written to the TD-3 yet" : "") +
+        (unsent ? " · NOT on the TD-3" : written ? " · written on the TD-3" : "") +
         "\nClick: edit and play this pattern · Shift+click: add it to the live chain";
     });
   }

@@ -261,20 +261,35 @@ class Pattern:
         """True if all active steps are rests."""
         return all(s.gate == "rest" for s in self.steps[: self.length])
 
+    def hardware_notes(self) -> Tuple[List[str], Dict[int, Tuple[int, bool, bool]]]:
+        """The pattern as the TD-3 stores it: 16 time values ("note", "tie", "rest"), and for each
+        step that starts a note its (pitch, accent, slide).
+
+        A tie with nothing to hold becomes a note. The slide of a tied note is the one of its last
+        step, where the glide into the next note starts.
+        """
+        kinds: List[str] = []
+        for st in self.steps[:16]:
+            held = bool(kinds) and kinds[-1] != "rest"
+            kinds.append("note" if st.gate == "tie" and not held else st.gate)
+        notes: Dict[int, Tuple[int, bool, bool]] = {}
+        for i, kind in enumerate(kinds):
+            if kind != "note":
+                continue
+            last = i
+            while last + 1 < 16 and last + 1 != self.length and kinds[last + 1] == "tie":
+                last += 1
+            st = self.steps[i]
+            notes[i] = (st.pitch, bool(st.accent and st.gate == "note"), bool(self.steps[last].slide))
+        return kinds, notes
+
     def hardware_signature(self) -> str:
-        """Deterministic hash of ONLY the hardware-stored step data (for diffing)."""
+        """Hash of what the TD-3 plays (active steps only): same signature = same pattern."""
+        kinds, notes = self.hardware_notes()
         payload = {
             "length": self.length,
             "triplet": self.triplet,
-            "steps": [
-                (
-                    DEFAULT_PITCH if s.gate == "rest" else s.pitch,
-                    s.gate,
-                    bool(s.accent and s.gate == "note"),
-                    bool(s.slide and s.gate != "rest"),
-                )
-                for s in self.steps[:16]
-            ],
+            "steps": [(kinds[i], notes.get(i)) for i in range(self.length)],
         }
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         return hashlib.sha1(raw).hexdigest()[:12]

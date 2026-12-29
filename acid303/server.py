@@ -63,14 +63,16 @@ class AppContext:
     def __init__(self, vault_path: Optional[str | Path] = None, auto_connect: bool = True) -> None:
         self.vault = BackupVault(db_path=vault_path)
         self.ws_clients: Set[WebSocket] = set()
+        self.simulate_only = not auto_connect  # the page must not connect to a TD-3 by itself
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._bank_lock = threading.RLock()
         self._save_timer: Optional[threading.Timer] = None
         # Maps slot_id -> last known hardware signature (from Pull or Push)
         self.hw_signatures: Dict[str, str] = {}
+        self.device_patterns: Dict[str, Pattern] = {}  # what the TD-3 holds, as last read or written
         # Maps slot_id -> signatures of what this app last wrote there. Such content came from the
         # app, so it needs no backup before the next push overwrites it.
-        self.written_signatures: Dict[str, Set[str]] = {}
+        self.written_signatures: Dict[str, str] = {}
 
         # Load last working bank or initialize starter acid bank + initial snapshot
         loaded = self.vault.load_working_bank()
@@ -103,9 +105,9 @@ class AppContext:
                     self.bank.config = HardwareConfig.from_dict(self.engine.hardware_config.to_dict())
             else:
                 # In simulator mode, all slots start synced with sim_bank
-                self.hw_signatures = {sid: self.bank.get(sid).hardware_signature() for sid in all_slot_ids()}
+                self.remember_device(self.engine.sim_bank.patterns)
         else:
-            self.hw_signatures = {sid: self.bank.get(sid).hardware_signature() for sid in all_slot_ids()}
+            self.remember_device(self.engine.sim_bank.patterns)
 
     def _on_engine_event(self, payload: Dict[str, Any]) -> None:
         if self.loop is None or not self.ws_clients:
@@ -127,6 +129,22 @@ class AppContext:
                 dead.append(ws)
         for ws in dead:
             self.ws_clients.discard(ws)
+
+    def remember_device(self, patterns: Dict[str, Pattern]) -> None:
+        """Remember what the TD-3 holds in some slots."""
+        for sid, pat in patterns.items():
+            self.device_patterns[sid] = pat.clone()
+            self.hw_signatures[sid] = pat.hardware_signature()
+
+    def forget_device(self) -> None:
+        self.device_patterns = {}
+        self.hw_signatures = {}
+
+    def device_state(self) -> Dict[str, Any]:
+        return {
+            "hw_signatures": self.hw_signatures,
+            "device_patterns": {sid: pat.to_dict() for sid, pat in self.device_patterns.items()},
+        }
 
     def save_working(self, immediate: bool = False) -> None:
         """Persist working bank to SQLite without blocking real-time MIDI edits."""
@@ -168,7 +186,7 @@ class AppContext:
         for pat in patterns:
             old = on_device[pat.slot_id]
             sig = old.hardware_signature()
-            if not old.is_empty() and sig != pat.hardware_signature() and sig not in self.written_signatures.get(pat.slot_id, set()):
+            if not old.is_empty() and sig != pat.hardware_signature() and sig != self.written_signatures.get(pat.slot_id):
                 at_risk.append(pat.slot_id)
         if not at_risk:
             return None
@@ -193,12 +211,8 @@ class AppContext:
             raise
         finally:
             for pat in patterns[:written]:
-                sig = pat.hardware_signature()
-                self.hw_signatures[pat.slot_id] = sig
-                # The TD-3 format cannot hold every combination (tie + slide), so also remember
-                # the signature the pattern has once read back.
-                stored = parse_pattern_sysex(build_put_pattern(pat))
-                self.written_signatures[pat.slot_id] = {sig, stored.hardware_signature() if stored else sig}
+                self.remember_device({pat.slot_id: pat})
+                self.written_signatures[pat.slot_id] = pat.hardware_signature()
         return written
 
     def diff_vs_latest_snapshot(self) -> Optional[Dict[str, Any]]:
@@ -413,7 +427,8 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             "scales": list_scales(),
             "snapshots": ctx.vault.list_snapshots(limit=100),
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),
-            "hw_signatures": ctx.hw_signatures,
+            "simulate_only": ctx.simulate_only,
+            **ctx.device_state(),
             "monitor": ctx.engine.get_monitor_log(limit=80),
         }
 
@@ -424,6 +439,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
 
     @app.post("/api/hardware/connect")
     async def connect_hardware(req: ConnectRequest):
+        ctx.forget_device()  # unknown until it is read (/api/hardware/check)
         status = await asyncio.to_thread(
             ctx.engine.connect,
             req.in_port,
@@ -436,6 +452,17 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         ctx.bank.config = HardwareConfig.from_dict(ctx.engine.hardware_config.to_dict())
         ctx.save_working()
         return {"status": status, "ports": ctx.engine.list_ports()}
+
+    @app.post("/api/hardware/check")
+    async def check_hardware():
+        """Read (only) what the TD-3 holds, so that the screen can tell what is written and what is not."""
+        try:
+            patterns = await asyncio.to_thread(ctx.engine.read_device)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc))
+        ctx.forget_device()
+        ctx.remember_device(patterns)
+        return ctx.device_state()
 
     @app.get("/api/hardware/config")
     async def read_hardware_config():
@@ -484,12 +511,12 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             pat.patch = existing.patch
 
         ctx.bank.set(slot_id, pat)
-        ctx.hw_signatures[pat.slot_id] = pat.hardware_signature()
+        ctx.remember_device({pat.slot_id: pat})
         ctx.save_working()
         ctx.sync_engine(pat.slot_id)
         return {
             "pattern": pat.to_dict(),
-            "hw_signatures": ctx.hw_signatures,
+            **ctx.device_state(),
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),
         }
 
@@ -522,7 +549,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
                     new_p.color = old_p.color
                     new_p.patch = old_p.patch
             ctx.bank = pulled
-            ctx.hw_signatures = {sid: pulled.get(sid).hardware_signature() for sid in all_slot_ids()}
+            ctx.remember_device(pulled.patterns)
             ctx.save_working(immediate=True)
         snap = ctx.vault.create_snapshot(
             ctx.bank,
@@ -533,7 +560,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         ctx.sync_engine()
         return {
             "bank": ctx.bank.to_dict(),
-            "hw_signatures": ctx.hw_signatures,
+            **ctx.device_state(),
             "snapshot": snap,
             "snapshots": ctx.vault.list_snapshots(limit=100),
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),
@@ -568,7 +595,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
         return {
             "written": written,
             "total": len(patterns),
-            "hw_signatures": ctx.hw_signatures,
+            **ctx.device_state(),
             "snapshot": snap,
             "device_snapshot": device_snap,
             "snapshots": ctx.vault.list_snapshots(limit=100),
@@ -613,6 +640,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             "ok": True,
             "scratch_slot": scratch_pat.slot_id,
             "status": ctx.engine.get_status(),
+            **ctx.device_state(),
             "message": f"Pushed {req.slot_id} to scratch slot {req.scratch_slot}. Select {req.scratch_slot} on your TD-3 and set Clock=USB to hear authentic internal hardware playback.",
         }
 
@@ -940,7 +968,7 @@ def create_app(vault_path: Optional[str | Path] = None, auto_connect: bool = Tru
             "restored_count": len(restored_slots),
             "push_error": push_error,
             "pushed_to_hardware": pushed,
-            "hw_signatures": ctx.hw_signatures,
+            **ctx.device_state(),
             "bank": ctx.bank.to_dict(),
             "snapshots": ctx.vault.list_snapshots(limit=150),
             "diff_vs_latest": ctx.diff_vs_latest_snapshot(),

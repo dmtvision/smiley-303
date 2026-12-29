@@ -304,7 +304,7 @@ export class VaultView {
         this.app.state.bank = res.bank;
         this.app.state.snapshots = res.snapshots;
         this.app.state.diffVsLatest = res.diff_vs_latest;
-        if (res.hw_signatures) this.app.state.hwSignatures = res.hw_signatures;
+        this.app.link.adopt(res);
         this.app.syncTopbar();
         this.pickedSlots.clear();
         this.app.renderAll();

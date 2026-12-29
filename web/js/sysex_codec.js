@@ -10,6 +10,7 @@ export const MAX_PITCH = 0x30; // 48 -> C4
 export const DEFAULT_PITCH = 0x18; // 24 -> C2
 export const TD3_DEFAULT_MODEL_ID = 0x0a;
 
+export const CMD_ACK = 0x01; // reply to a write: 00 00 = done, 00 01 = refused
 export const CMD_GET_PRODUCT_NAME = 0x06;
 export const CMD_PRODUCT_NAME_RESP = 0x07;
 export const CMD_GET_FIRMWARE = 0x08;
@@ -138,24 +139,48 @@ export function normalizeStep(s) {
   };
 }
 
+/**
+ * The pattern as the TD-3 stores it: 16 time values ("note", "tie", "rest"), and for each step
+ * that starts a note its { pitch, accent, slide }.
+ * A tie with nothing to hold becomes a note. The slide of a tied note is the one of its last step,
+ * where the glide into the next note starts.
+ */
+export function hardwareNotes(pat) {
+  const length = Math.max(1, Math.min(16, Math.trunc(Number(pat.length) || 16)));
+  const steps = Array.from({ length: 16 }, (_, i) => pat.steps[i] || { pitch: DEFAULT_PITCH, gate: "rest" });
+  const kinds = [];
+  for (const st of steps) {
+    const held = kinds.length > 0 && kinds[kinds.length - 1] !== "rest";
+    kinds.push(st.gate === "tie" && !held ? "note" : st.gate);
+  }
+  const notes = new Map();
+  kinds.forEach((kind, i) => {
+    if (kind !== "note") return;
+    let last = i;
+    while (last + 1 < 16 && last + 1 !== length && kinds[last + 1] === "tie") last++;
+    const st = steps[i];
+    notes.set(i, { pitch: clampPitch(st.pitch), accent: Boolean(st.accent) && st.gate === "note", slide: Boolean(steps[last].slide) });
+  });
+  return { length, kinds, notes };
+}
+
+/** 48-bit hash of what the TD-3 plays (active steps only): same signature = same pattern. */
 export function computeHardwareSignature(pat) {
-  // Fast deterministic 48-bit FNV-like hex signature over canonical hardware step bytes
-  const len = Math.max(1, Math.min(16, Math.trunc(Number(pat.length) || 16)));
-  const trip = pat.triplet ? 1 : 0;
+  const { length, kinds, notes } = hardwareNotes(pat);
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   const feed = (v) => {
     h1 = Math.imul(h1 ^ (v & 0xff), 0x01000193) >>> 0;
     h2 = Math.imul(h2 ^ ((v + 17) & 0xff), 0x85ebca6b) >>> 0;
   };
-  feed(len);
-  feed(trip);
-  for (let i = 0; i < 16; i++) {
-    const st = pat.steps[i] || { pitch: DEFAULT_PITCH, gate: "rest", accent: false, slide: false };
-    feed(st.gate === "rest" ? DEFAULT_PITCH : clampPitch(st.pitch));
-    feed(st.gate === "note" ? 1 : st.gate === "tie" ? 2 : 0);
-    feed(st.accent && st.gate === "note" ? 1 : 0);
-    feed(st.slide && st.gate !== "rest" ? 1 : 0);
+  feed(length);
+  feed(pat.triplet ? 1 : 0);
+  for (let i = 0; i < length; i++) {
+    const n = notes.get(i);
+    feed({ rest: 0, note: 1, tie: 2 }[kinds[i]]);
+    feed(n ? n.pitch : 0);
+    feed(n?.accent ? 1 : 0);
+    feed(n?.slide ? 1 : 0);
   }
   return h1.toString(16).padStart(8, "0") + (h2 >>> 16).toString(16).padStart(4, "0");
 }
@@ -236,62 +261,61 @@ export function decodeNibbleBitmask(four) {
   return out;
 }
 
+/**
+ * 110-byte pattern data block shared by SysEx 0x78 and .seq files.
+ * Like the TB-303, the TD-3 does not store pitch, accent and slide per step: they are three lists
+ * with one entry per *note*, in playing order. Ties and rests take no entry. The time values
+ * (note / tie / rest) are stored per step, as two bit masks.
+ */
 export function encodePatternPayload(pat) {
+  const { length, kinds, notes } = hardwareNotes(pat);
+  const entries = [...notes.values()];
+  while (entries.length < 16) entries.push({ pitch: DEFAULT_PITCH, accent: false, slide: false });
   const out = [];
-  for (let i = 0; i < 16; i++) {
-    const st = pat.steps[i];
-    const p = st.gate === "rest" ? DEFAULT_PITCH : clampPitch(st.pitch);
-    out.push((p >> 4) & 0x0f, p & 0x0f);
-  }
-  for (let i = 0; i < 16; i++) {
-    const st = pat.steps[i];
-    out.push(0x00, st.accent && st.gate === "note" ? 0x01 : 0x00);
-  }
-  for (let i = 0; i < 16; i++) {
-    const st = pat.steps[i];
-    out.push(0x00, st.slide && st.gate !== "rest" ? 0x01 : 0x00);
-  }
+  for (const { pitch } of entries) out.push((pitch >> 4) & 0x0f, pitch & 0x0f);
+  for (const { accent } of entries) out.push(0x00, accent ? 0x01 : 0x00);
+  for (const { slide } of entries) out.push(0x00, slide ? 0x01 : 0x00);
   out.push(0x00, pat.triplet ? 0x01 : 0x00);
-  const len = Math.max(1, Math.min(16, pat.length || 16));
-  out.push((len >> 4) & 0x0f, len & 0x0f);
+  out.push((length >> 4) & 0x0f, length & 0x0f);
   out.push(0x00, 0x00);
-  out.push(...encodeNibbleBitmask(pat.steps.map((s) => s.gate !== "tie" && !s.slide)));
-  out.push(...encodeNibbleBitmask(pat.steps.map((s) => s.gate === "rest")));
+  // (gate, rest) per step: note = (1, 0), tie = (0, 0), rest = (1, 1)
+  out.push(...encodeNibbleBitmask(kinds.map((k) => k !== "tie")));
+  out.push(...encodeNibbleBitmask(kinds.map((k) => k === "rest")));
   return out;
 }
 
+/** Decode the 110-byte pattern data block (see encodePatternPayload). */
 export function decodePatternPayload(payload, group = 0, patternIdx = 0) {
   if (!payload || payload.length < PATTERN_PAYLOAD_LEN) {
     throw new Error("Pattern payload too short");
   }
-  const pitches = [];
-  for (let i = 0; i < 16; i++) {
-    const raw = (((payload[i * 2] << 4) | (payload[i * 2 + 1] & 0x0f)) & 0x7f);
-    pitches.push(clampPitch(raw));
-  }
+  // The top bit of a pitch only says that it was entered with the high C key.
+  const pitches = Array.from({ length: 16 }, (_, i) => clampPitch(((payload[i * 2] << 4) | (payload[i * 2 + 1] & 0x0f)) & 0x7f));
   const accents = Array.from({ length: 16 }, (_, i) => Boolean(payload[32 + i * 2 + 1] & 0x01));
   const slides = Array.from({ length: 16 }, (_, i) => Boolean(payload[64 + i * 2 + 1] & 0x01));
-  const triplet = Boolean(payload[97] & 0x01);
   let length = ((payload[98] & 0x0f) << 4) | (payload[99] & 0x0f);
   if (length < 1 || length > 16) length = 16;
-  const tieNotTied = decodeNibbleBitmask(payload.slice(102, 106));
-  const restFlags = decodeNibbleBitmask(payload.slice(106, 110));
+  const gateBits = decodeNibbleBitmask(payload.slice(102, 106));
+  const restBits = decodeNibbleBitmask(payload.slice(106, 110));
 
-  const steps = Array.from({ length: 16 }, (_, i) => {
-    const gate = restFlags[i]
-      ? "rest"
-      : !tieNotTied[i] && !slides[i] && i > 0 && !restFlags[i - 1]
-        ? "tie"
-        : "note";
-    return {
-      pitch: pitches[i],
-      gate,
-      accent: accents[i] && gate === "note",
-      slide: slides[i] && gate !== "rest",
-      locked: false,
-    };
-  });
-  return sanitizePattern({ group, pattern: patternIdx, length, triplet, steps });
+  const steps = [];
+  let entry = -1; // list entry of the note being played
+  for (let i = 0; i < 16; i++) {
+    if (gateBits[i] && !restBits[i]) {
+      entry++;
+      steps.push({ pitch: pitches[entry], gate: "note", accent: accents[entry], slide: slides[entry], locked: false });
+    } else if (!gateBits[i] && !restBits[i] && i > 0 && steps[i - 1].gate !== "rest") {
+      steps.push({ pitch: pitches[entry], gate: "tie", accent: false, slide: slides[entry], locked: false });
+    } else {
+      // A rest, or a tie with no note to hold (the TD-3 is silent there).
+      steps.push({ pitch: DEFAULT_PITCH, gate: "rest", accent: false, slide: false, locked: false });
+    }
+  }
+  // In the app, the slide of a tied note is on its last step.
+  for (let i = 0; i < 15; i++) {
+    if (steps[i + 1].gate === "tie" && i + 1 !== length) steps[i].slide = false;
+  }
+  return sanitizePattern({ group, pattern: patternIdx, length, triplet: Boolean(payload[97] & 0x01), steps });
 }
 
 // ---------------- Framed SysEx Builders & Parsers (Include F0..F7 for WebMIDI) ----------------
@@ -337,9 +361,9 @@ export function buildConfigSetMessages(cfg, modelId = TD3_DEFAULT_MODEL_ID) {
     new Uint8Array([...h, CMD_SET_TRANSPOSE, Math.max(0, Math.min(24, c.midi_transpose + 12)), 0xf7]),
     new Uint8Array([...h, CMD_SET_PITCH_BEND, c.pitch_bend_range, 0x00, 0xf7]),
     new Uint8Array([...h, CMD_SET_KEY_PRIORITY, c.key_priority, 0xf7]),
-    new Uint8Array([...h, CMD_SET_MULTI_TRIGGER, 0x01, c.multi_trigger ? 1 : 0, 0xf7]),
+    new Uint8Array([...h, CMD_SET_MULTI_TRIGGER, c.multi_trigger ? 1 : 0, 0x00, 0xf7]),
     new Uint8Array([...h, CMD_SET_CLOCK_POLARITY, c.clock_polarity, 0xf7]),
-    new Uint8Array([...h, CMD_SET_CLOCK_RATE, c.clock_rate, 0xf7]),
+    new Uint8Array([...h, CMD_SET_CLOCK_RATE, c.clock_rate === 8 ? 3 : c.clock_rate, 0xf7]),
     new Uint8Array([...h, CMD_SET_CLOCK_SOURCE, c.clock_source, 0xf7]),
     new Uint8Array([...h, CMD_SET_ACCENT_VEL, c.accent_velocity, 0xf7]),
   ];
@@ -378,7 +402,7 @@ export function parseConfigSysEx(bytes) {
     key_priority: bytes[off + 11],
     multi_trigger: Boolean(bytes[off + 12]),
     clock_polarity: bytes[off + 13],
-    clock_rate: bytes[off + 14],
+    clock_rate: bytes[off + 14] === 3 ? 8 : bytes[off + 14], // 48 PPQ reads as 3 or 8
     clock_source: bytes[off + 15],
     accent_velocity: bytes[off + 16],
   });

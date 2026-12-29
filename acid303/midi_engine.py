@@ -37,6 +37,7 @@ from .models import (
     gp_from_slot_id,
 )
 from .sysex import (
+    CMD_ACK,
     CMD_CONFIG_RESP,
     CMD_FIRMWARE_RESP,
     CMD_PRODUCT_NAME_RESP,
@@ -142,7 +143,7 @@ class MidiEngine:
     ) -> None:
         self._on_event = on_event
         self._lock = threading.RLock()
-        self._sysex_io_lock = threading.Lock()
+        self._sysex_io_lock = threading.RLock()  # a write reads the slot back while it holds the lock
 
         # MIDI connection state
         self.simulated: bool = True
@@ -602,12 +603,38 @@ class MidiEngine:
         with self._sysex_io_lock:
             self._flush_all_notes()
             payload = build_put_pattern(pat, model_id=self.model_id)
+            self._drain_sysex_rx()
             if not self._send_sysex(payload, f"Push {pat.slot_id}"):
                 raise TransferError(
                     f"Could not write {pat.slot_id}: the TD-3 is not reachable (unplugged or port closed). "
                     "Check the USB cable, then reconnect from the device pill."
                 )
-            time.sleep(max(0.03, self.sysex_pacing_ms / 1000.0))
+            can_read = self._in_port is not None
+            reply = self._wait_sysex_reply(lambda d: len(d) >= 9 and d[6] == CMD_ACK, timeout=0.4) if can_read else None
+            if reply is not None and reply[8] != 0:
+                raise TransferError(f"The TD-3 refused to write {pat.slot_id}.")
+            if reply is None:
+                time.sleep(max(0.03, self.sysex_pacing_ms / 1000.0))
+            if not can_read:
+                return  # nothing to check with
+            # Read the slot back: "written" on the screen must mean that the TD-3 really holds it.
+            try:
+                stored = self.pull_pattern(pat.slot_id)
+            except TimeoutError as exc:
+                raise TransferError(f"{pat.slot_id} was sent but could not be checked. {exc}") from exc
+            if stored.hardware_signature() != pat.hardware_signature():
+                raise TransferError(f"{pat.slot_id} was sent, but the TD-3 holds something else. Try again.")
+
+    def read_device(self) -> Dict[str, Pattern]:
+        """What the TD-3 holds in all 64 slots (read only, about 1/4 s). Stops playback."""
+        self.stop_playback()
+        if not self.simulated and self._in_port is None:
+            return {}
+        self._transfer_active = True
+        try:
+            return {sid: self.pull_pattern(sid) for sid in all_slot_ids()}
+        finally:
+            self._transfer_active = False
 
     def pull_all_64(self, progress_cb: Optional[Callable[[int, int, str], None]] = None) -> Bank64:
         """Pull all 64 patterns + hardware config cleanly with bus isolation & progress."""
@@ -710,12 +737,17 @@ class MidiEngine:
         live_midi_offset: Optional[int] = None,
         sysex_pacing_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
+        if self._output_mode == "hw_scratch" and output_mode in ("synth", "midi", "both"):
+            self.stop_playback()
         with self._lock:
             if bpm is not None:
                 self._bpm = max(40.0, min(240.0, float(bpm)))
             if swing is not None:
                 self._swing = max(0.50, min(0.66, float(swing)))
             if output_mode in ("synth", "midi", "both", "hw_scratch"):
+                # The clock only drives the TD-3's own sequencer: back to live notes, switch it off.
+                if self._output_mode == "hw_scratch" and output_mode != "hw_scratch":
+                    self._send_midi_clock = False
                 self._output_mode = output_mode
                 # Automatically prevent double-triggering:
                 # hw_scratch uses internal sequencer via MIDI Clock, while midi/both streams notes

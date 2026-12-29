@@ -108,7 +108,7 @@ def test_good_files_still_import_when_one_file_is_bad(tmp_path):
 def test_shared_ui_files_are_identical_in_both_editions():
     shared = ["audio_engine.js", "bank_ui.js", "hardware_ui.js", "help_text.js",
               "mod_core.js", "mod_ui.js",
-              "sequencer_ui.js", "sparkline.js", "vault_ui.js"]
+              "sequencer_ui.js", "sparkline.js", "td3_link.js", "vault_ui.js"]
     for name in shared:
         a = (ROOT / "frontend" / "js" / name).read_bytes()
         b = (ROOT / "web" / "js" / name).read_bytes()

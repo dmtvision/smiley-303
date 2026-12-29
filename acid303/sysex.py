@@ -38,6 +38,7 @@ TD3_FAMILY_ID = (0x00, 0x01)
 TD3_DEFAULT_MODEL_ID = 0x0A
 
 # Command bytes
+CMD_ACK = 0x01  # reply to a write: 00 00 = done, 00 01 = refused
 CMD_GET_PRODUCT_NAME = 0x06
 CMD_PRODUCT_NAME_RESP = 0x07
 CMD_GET_FIRMWARE = 0x08
@@ -122,90 +123,68 @@ def _decode_nibble_bitmask(four_bytes: Sequence[int]) -> List[bool]:
 
 
 def encode_pattern_payload(pattern: Pattern) -> List[int]:
-    """Encode the 110-byte pattern data block shared by SysEx 0x78 (0x0C..0x79) and .seq files."""
+    """Encode the 110-byte pattern data block shared by SysEx 0x78 (0x0C..0x79) and .seq files.
+
+    Like the TB-303, the TD-3 does not store pitch, accent and slide per step: they are three lists
+    with one entry per *note*, in playing order. Ties and rests take no entry. The time values
+    (note / tie / rest) are stored per step, as two bit masks.
+    """
+    kinds, notes = pattern.hardware_notes()
+    entries = [notes[i] for i in sorted(notes)]
+    entries += [(DEFAULT_PITCH, False, False)] * (16 - len(entries))
     out: List[int] = []
-    # 1. Pitches (32 bytes = 16 steps × 2 nibbles)
-    for i in range(16):
-        st = pattern.steps[i]
-        p = clamp_pitch(st.pitch) if st.gate != "rest" else DEFAULT_PITCH
-        out.append((p >> 4) & 0x0F)
-        out.append(p & 0x0F)
-    # 2. Accents (32 bytes)
-    for i in range(16):
-        st = pattern.steps[i]
-        out.append(0x00)
-        out.append(0x01 if (st.accent and st.gate == "note") else 0x00)
-    # 3. Slides (32 bytes)
-    for i in range(16):
-        st = pattern.steps[i]
-        out.append(0x00)
-        out.append(0x01 if (st.slide and st.gate != "rest") else 0x00)
-    # 4. Triplet mode (2 bytes)
-    out.extend([0x00, 0x01 if pattern.triplet else 0x00])
-    # 5. Step length (2 bytes: MSB, LSB nibble pair; 16 = 0x01, 0x00)
+    for pitch, _, _ in entries:
+        p = clamp_pitch(pitch)
+        out += [(p >> 4) & 0x0F, p & 0x0F]
+    for _, accent, _ in entries:
+        out += [0x00, int(accent)]
+    for _, _, slide in entries:
+        out += [0x00, int(slide)]
+    out += [0x00, 0x01 if pattern.triplet else 0x00]
     length = max(1, min(16, int(pattern.length)))
-    out.extend([(length >> 4) & 0x0F, length & 0x0F])
-    # 6. Reserved (2 bytes)
-    out.extend([0x00, 0x00])
-    # 7. Tie bitmask (4 bytes): bit=1 means normal gate, bit=0 means held gate (Tie or Slide)
-    tie_bits = [(pattern.steps[i].gate != "tie" and not pattern.steps[i].slide) for i in range(16)]
-    out.extend(_encode_nibble_bitmask(tie_bits))
-    # 8. Rest bitmask (4 bytes): bit=1 means REST, bit=0 means SOUNDING (note or tie)
-    rest_bits = [pattern.steps[i].gate == "rest" for i in range(16)]
-    out.extend(_encode_nibble_bitmask(rest_bits))
+    out += [(length >> 4) & 0x0F, length & 0x0F]  # 16 = 0x01, 0x00
+    out += [0x00, 0x00]  # reserved
+    # (gate, rest) per step: note = (1, 0), tie = (0, 0), rest = (1, 1)
+    out += _encode_nibble_bitmask([k != "tie" for k in kinds])
+    out += _encode_nibble_bitmask([k == "rest" for k in kinds])
     assert len(out) == PATTERN_PAYLOAD_LEN
     return out
 
 
 def decode_pattern_payload(payload: Sequence[int], group: int = 0, pattern_idx: int = 0) -> Pattern:
-    """Decode the 110-byte pattern data block into a Pattern instance."""
+    """Decode the 110-byte pattern data block (see encode_pattern_payload) into a Pattern."""
     if len(payload) < PATTERN_PAYLOAD_LEN:
         raise ValueError(f"Pattern payload too short: {len(payload)} < {PATTERN_PAYLOAD_LEN}")
     p = list(payload)
-
-    pitches: List[int] = []
-    for i in range(16):
-        msb = p[i * 2]
-        lsb = p[i * 2 + 1]
-        raw = ((msb << 4) | (lsb & 0x0F)) & 0x7F
-        pitches.append(clamp_pitch(raw))
-
+    # The top bit of a pitch only says that it was entered with the high C key.
+    pitches = [clamp_pitch(((p[i * 2] << 4) | (p[i * 2 + 1] & 0x0F)) & 0x7F) for i in range(16)]
     accents = [bool(p[32 + i * 2 + 1] & 0x01) for i in range(16)]
     slides = [bool(p[64 + i * 2 + 1] & 0x01) for i in range(16)]
-    triplet = bool(p[96 + 1] & 0x01)
     length = ((p[98] & 0x0F) << 4) | (p[99] & 0x0F)
     if length < 1 or length > 16:
         length = 16
-
-    tie_not_tied = _decode_nibble_bitmask(p[102:106])  # True = new note, False = tie
-    rest_flags = _decode_nibble_bitmask(p[106:110])    # True = rest, False = active
+    gate_bits = _decode_nibble_bitmask(p[102:106])
+    rest_bits = _decode_nibble_bitmask(p[106:110])
 
     steps: List[Step] = []
+    entry = -1  # list entry of the note being played
     for i in range(16):
-        if rest_flags[i]:
-            gate = "rest"
-        elif not tie_not_tied[i] and not slides[i] and i > 0 and not rest_flags[i - 1]:
-            # On real TD-3/TD-3-MO hardware, Slide steps also clear their tie bit to hold gate;
-            # only a non-slid step following a sounding step with tie_bit=0 is an actual Tie.
-            gate = "tie"
+        if gate_bits[i] and not rest_bits[i]:
+            entry += 1
+            steps.append(Step(pitch=pitches[entry], gate="note", accent=accents[entry]))
+        elif not gate_bits[i] and not rest_bits[i] and steps and steps[-1].gate != "rest":
+            steps.append(Step(pitch=pitches[entry], gate="tie"))
         else:
-            gate = "note"
-        steps.append(
-            Step(
-                pitch=pitches[i],
-                gate=gate,
-                accent=accents[i] and gate == "note",
-                slide=slides[i] and gate != "rest",
-            )
-        )
+            # A rest, or a tie with no note to hold (the TD-3 is silent there).
+            steps.append(Step(gate="rest"))
+            continue
+        steps[i].slide = slides[entry]
+    # In the app, the slide of a tied note is on its last step.
+    for i in range(15):
+        if steps[i + 1].gate == "tie" and i + 1 != length:
+            steps[i].slide = False
 
-    return Pattern(
-        group=group,
-        pattern=pattern_idx,
-        length=length,
-        triplet=triplet,
-        steps=steps,
-    )
+    return Pattern(group=group, pattern=pattern_idx, length=length, triplet=bool(p[97] & 0x01), steps=steps)
 
 
 # ---------------------------------------------------------------------------
@@ -251,9 +230,9 @@ def build_config_set_messages(
         h + [CMD_SET_TRANSPOSE, max(0, min(24, cfg.midi_transpose + 12))],
         h + [CMD_SET_PITCH_BEND, max(0, min(12, cfg.pitch_bend_range)), 0x00],
         h + [CMD_SET_KEY_PRIORITY, max(0, min(2, cfg.key_priority))],
-        h + [CMD_SET_MULTI_TRIGGER, 0x01, 1 if cfg.multi_trigger else 0],
+        h + [CMD_SET_MULTI_TRIGGER, 1 if cfg.multi_trigger else 0, 0x00],
         h + [CMD_SET_CLOCK_POLARITY, max(0, min(1, cfg.clock_polarity))],
-        h + [CMD_SET_CLOCK_RATE, cfg.clock_rate if cfg.clock_rate in (0, 1, 2, 8) else 2],
+        h + [CMD_SET_CLOCK_RATE, {0: 0, 1: 1, 2: 2, 8: 3}.get(cfg.clock_rate, 2)],
         h + [CMD_SET_CLOCK_SOURCE, max(0, min(3, cfg.clock_source))],
         h + [CMD_SET_ACCENT_VEL, max(0, min(127, cfg.accent_velocity))],
     ]
@@ -300,7 +279,7 @@ def parse_config_sysex(data: Sequence[int]) -> Optional[HardwareConfig]:
         key_priority=max(0, min(2, int(raw[11]))),
         multi_trigger=bool(raw[12]),
         clock_polarity=max(0, min(1, int(raw[13]))),
-        clock_rate=raw[14] if raw[14] in (0, 1, 2, 8) else 2,
+        clock_rate={0: 0, 1: 1, 2: 2, 3: 8, 8: 8}.get(raw[14], 2),  # 48 PPQ reads as 3 or 8
         clock_source=max(0, min(3, int(raw[15]))),
         accent_velocity=max(0, min(127, int(raw[16]))),
     )

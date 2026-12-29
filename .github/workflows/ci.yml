@@ -31,7 +31,8 @@ jobs:
       - name: Check JS syntax (desktop & web)
         run: |
           for f in frontend/js/*.js web/js/*.js; do
-            node --check "$f"
+            # As .mjs: for a .js file, node --check misses errors in modules.
+            cp "$f" "$RUNNER_TEMP/check.mjs" && node --check "$RUNNER_TEMP/check.mjs" || { echo "Syntax error in $f"; exit 1; }
           done
 
       - name: Run Web module unit tests

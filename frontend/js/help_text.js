@@ -15,9 +15,9 @@ export const HELP_TEXT = {
   '.nav-tab[data-view="bank"]': "Overview of all 64 pattern slots (Groups 1-4 × Sections A/B × Patterns 1-8). Copy, import, pull from and push to the TD-3.",
   '.nav-tab[data-view="vault"]': "Backup history: every pull, push, import and manual backup is kept here. Compare and restore.",
   "#input-bpm": "Tempo in BPM (40-240). Type a value and press Enter.",
-  '#output-mode-seg [data-mode="synth"]': "Play through the built-in software 303 synth only (computer speakers).",
-  '#output-mode-seg [data-mode="midi"]': "Play the notes on the TD-3 over USB MIDI only (no software sound).",
-  '#output-mode-seg [data-mode="both"]': "Play on the software synth and on the TD-3 at the same time.",
+  '#output-mode-seg [data-mode="synth"]': "Hear the pattern on the app's own 303 synth only (computer speakers).",
+  '#output-mode-seg [data-mode="midi"]': "Hear the pattern on the TD-3 only: the app sends it the notes live over USB, whether the pattern is written on it or not.",
+  '#output-mode-seg [data-mode="both"]': "Hear the pattern on the app's own synth and on the TD-3 at the same time.",
   "#select-drums": "Built-in 909 drum loop played along with the pattern (software only, never sent to the TD-3).",
   "#drum-vol": "Volume of the built-in 909 drum loop.",
   "#btn-quick-backup": "Save a snapshot of all 64 patterns to the Vault now. The number shows how many slots changed since the last backup.",
@@ -80,7 +80,7 @@ export const HELP_TEXT = {
 
   // ---- Bank 64 -------------------------------------------------------------------
   "#bank-group-seg [data-gf]": "Show all 64 slots or only one group.",
-  "#bank-pill-seg [data-pf]": "Show only some slots: used, modified since the last backup, with accents, or in triplet mode.",
+  "#bank-pill-seg [data-pf]": "Show only some slots: used, modified since the last backup, not written on the TD-3, with accents, or in triplet mode.",
   "#bank-search": "Show only slots whose ID, name or genre contains this text.",
   "#btn-bank-push-sel": "Write the selected slots to the TD-3 (Ctrl/Shift+click cards to select). What the TD-3 held there is backed up first.",
   "#btn-bank-export-syx": "Download all 64 patterns as one .syx file.",
@@ -156,10 +156,11 @@ export function installHelpText(root = document.body) {
 export const QUICK_GUIDE = [
   ["SEQUENCER", "Edit one pattern. Click or drag in the piano roll to place notes, right-click for a rest. Use ACID GEN to create a line, TRANSFORM to reshape it. All 64 patterns are at the top: click one to switch, Shift+click to queue it in the live chain."],
   ["LIVE MOD", "Two LFOs in time with the tempo (right-hand panel). Pick a preset, or choose what moves, the shape, the speed and the depth. HOLD plays the effect only while you press. Each target says where you hear it: TD-3, or only the app's own synth."],
+  ["PLAY or WRITE?", "PLAY sends the notes to the TD-3 live: you hear any pattern without writing it, as long as the sound is set to TD-3 or BOTH. WRITE stores the pattern in the TD-3's memory, to play it later on the machine without the computer. A green dot means the slot is on the TD-3, a yellow one that it is not."],
   ["BANK 64", "All 64 slots of the TD-3. Pull them from the machine, rearrange them, then push them back."],
   ["VAULT", "Every pull, push and import is backed up automatically. Pick an old backup to compare, listen and restore."],
-  ["Device pill (top left)", "Connect to the TD-3 over USB or use the simulator; machine settings and MIDI monitor."],
-  ["Safety", "Nothing is written to the TD-3 unless you press a PUSH / WRITE button (or turn AUTO-WRITE on). What the TD-3 held in the slots is read and saved to the VAULT before a PUSH or WRITE (not on each AUTO-WRITE)."],
+  ["Device pill (top left)", "The app connects to the TD-3 by itself when it is plugged in over USB. Here you can choose the ports or the simulator, and change the machine settings."],
+  ["Safety", "Nothing is written to the TD-3 unless you press a PUSH / WRITE button (or turn AUTO-WRITE on). WRITE shows you what would be replaced first. What the TD-3 held in a slot is saved to the VAULT before the app replaces it, and every write is read back to check it."],
   ["Source code", "https://github.com/dmtvision/smiley-303 (documentation, updates, bug reports)."],
 ];
 

@@ -10,6 +10,7 @@ import { HardwareDrawer } from "./hardware_ui.js";
 import { LocalWebBackend } from "./local_backend.js";
 import { SequencerView } from "./sequencer_ui.js";
 import { escapeHtml } from "./sparkline.js";
+import { Td3Link } from "./td3_link.js";
 import { VaultView } from "./vault_ui.js";
 import { installHelpText, QUICK_GUIDE, SHORTCUTS } from "./help_text.js";
 
@@ -28,7 +29,8 @@ class Smiley303WebApp {
       scales: [],
       snapshots: [],
       diffVsLatest: null,
-      hwSignatures: {},
+      hwSignatures: {}, // slot -> signature of what the TD-3 holds
+      devicePatterns: {}, // slot -> the pattern the TD-3 holds
       autoWriteHw: false,
       monitor: [],
       chain: [],
@@ -42,6 +44,7 @@ class Smiley303WebApp {
     this._autoWriteTimer = null;
     this._cc74Throttle = 0;
 
+    this.link = new Td3Link(this);
     this.seqView = new SequencerView(document.getElementById("view-sequencer"), this);
     this.bankView = new BankExplorerView(document.getElementById("view-bank"), this);
     this.vaultView = new VaultView(document.getElementById("view-vault"), this);
@@ -72,7 +75,7 @@ class Smiley303WebApp {
     this.state.scales = data.scales || [];
     this.state.snapshots = data.snapshots || [];
     this.state.diffVsLatest = data.diff_vs_latest;
-    this.state.hwSignatures = data.hw_signatures || {};
+    this.link.adopt(data);
     this.state.monitor = data.monitor || [];
 
     const active = this.getActivePattern();
@@ -83,6 +86,7 @@ class Smiley303WebApp {
 
     this.syncTopbar();
     this.renderAll();
+    this.link.autoConnect();
   }
 
   // ---------------- Local In-Browser API Router (Zero Network Calls) ----------------
@@ -130,6 +134,8 @@ class Smiley303WebApp {
     } else if (msg.type === "status") {
       this.state.status = msg.status;
       this.syncTopbar();
+    } else if (msg.type === "td3_found") {
+      this.link.onTd3Found();
     } else if (msg.type === "notice") {
       this.toast(msg.message, Boolean(msg.error));
     } else if (msg.type === "transfer") {
@@ -243,7 +249,7 @@ class Smiley303WebApp {
   scheduleAutoWrite(sid) {
     if (!this.state.autoWriteHw) return;
     clearTimeout(this._autoWriteTimer);
-    this._autoWriteTimer = setTimeout(() => this.writeSingleSlotToHardware(sid, { quiet: true }), 450);
+    this._autoWriteTimer = setTimeout(() => this.link.write(sid, { quiet: true }), 450);
   }
 
   /** Remember some slots before a bank operation. Returns a function that puts them back. */
@@ -266,43 +272,24 @@ class Smiley303WebApp {
     if (res && res.pattern) {
       if (res.pattern.slot_id === this.state.activeSlot) this.pushUndoSnapshot(); // your edit stays one Ctrl+Z away
       this.state.bank.patterns[res.pattern.slot_id] = res.pattern;
-      if (res.hw_signatures) this.state.hwSignatures = res.hw_signatures;
+      this.link.adopt(res);
       this.state.diffVsLatest = res.diff_vs_latest;
       this.syncTopbar();
       this.renderAll();
-      this.toast(`Read slot ${slotId} from ${this.state.status.device_model || "TD-3"}.`);
+      this.toast(`${slotId} now holds the pattern of the ${this.state.status.device_model || "TD-3"}.`, false, slotId === this.state.activeSlot ? () => this.undo() : null);
     }
   }
 
-  async writeSingleSlotToHardware(slotId, opts = {}) {
-    await this.flushEdits();
-    const res = await this.api("/api/hardware/push-slots", {
-      method: "POST",
-      body: JSON.stringify({ slot_ids: [slotId], auto_snapshot: false, backup_device: !opts.quiet }),
-    });
-    if (res) {
-      if (res.hw_signatures) this.state.hwSignatures = res.hw_signatures;
-      if (res.snapshots) this.state.snapshots = res.snapshots;
-      this.state.diffVsLatest = res.diff_vs_latest;
-      this.syncTopbar();
-      if (this.currentView === "sequencer") this.seqView.updateSyncBar(this.getActivePattern());
-      if (!opts.quiet) this.toast(`Written ${slotId} to ${this.state.status.device_model || "TD-3"} memory!${res.device_snapshot ? " What it held before is in the VAULT." : ""}`);
-    }
+  cycleClockSource() {
+    return this.setClockSource((this.state.status?.config?.clock_source ?? 0) === 0 ? 2 : 0);
   }
 
-  async cycleClockSource() {
-    const cur = this.state.status?.config?.clock_source ?? 0;
-    const next = cur === 0 ? 2 : 0;
-    const res = await this.api("/api/hardware/clock-source", {
-      method: "POST",
-      body: JSON.stringify({ source: next }),
-    });
-    if (res && res.status) {
-      this.state.status = res.status;
-      this.syncTopbar();
-      const name = next === 0 ? "INTERNAL (Safe to unplug & play standalone)" : "MIDI USB (Synced to Computer)";
-      this.toast(`TD-3 Clock Source → ${name}`);
-    }
+  async setClockSource(source) {
+    const res = await this.api("/api/hardware/clock-source", { method: "POST", body: JSON.stringify({ source }) });
+    if (!res || !res.status) return;
+    this.state.status = res.status;
+    this.syncTopbar();
+    this.toast(source === 0 ? "The TD-3 now uses its own clock: its START button works without the computer." : "The TD-3 now follows the clock sent over USB.");
   }
 
   previewSingleNote(pitch, accent = false) {
@@ -327,6 +314,7 @@ class Smiley303WebApp {
 
   async togglePlay() {
     this.audio.ensureContext();
+    if (!(await this.link.readyToPlay())) return;
     const res = await this.api("/api/transport", {
       method: "POST",
       body: JSON.stringify({ action: "toggle", active_slot: this.state.activeSlot }),
@@ -387,7 +375,7 @@ class Smiley303WebApp {
     const res = await this.api("/api/hardware/pull-all", { method: "POST" });
     if (res && res.bank) {
       this.state.bank = res.bank;
-      if (res.hw_signatures) this.state.hwSignatures = res.hw_signatures;
+      this.link.adopt(res);
       this.state.snapshots = res.snapshots;
       this.state.diffVsLatest = res.diff_vs_latest;
       this.syncTopbar();
@@ -414,7 +402,7 @@ class Smiley303WebApp {
       body: JSON.stringify({ slot_ids: slotIds, auto_snapshot: true }),
     });
     if (res) {
-      if (res.hw_signatures) this.state.hwSignatures = res.hw_signatures;
+      this.link.adopt(res);
       this.state.snapshots = res.snapshots;
       this.state.diffVsLatest = res.diff_vs_latest;
       this.syncTopbar();
@@ -511,8 +499,12 @@ class Smiley303WebApp {
     const st = this.state.status || {};
     const dot = document.getElementById("hw-status-dot");
     const txt = document.getElementById("hw-status-text");
+    this.link.watch();
     this.seqView.modRack?.adopt(st.mod);
-    if (this.state.bank && this.seqView._built) this.seqView._markRack();
+    if (this.state.bank && this.seqView._built) {
+      this.seqView._markRack();
+      this.link.refresh();
+    }
     dot.className = "status-dot" + (!st.connected ? " err" : !st.simulated ? " usb" : "");
     txt.textContent = st.connected
       ? `${st.device_model || "TD-3"} · ${st.simulated ? "WEB SIM" : "WEBMIDI"}`
@@ -560,16 +552,9 @@ class Smiley303WebApp {
     document.getElementById("input-bpm").addEventListener("change", (e) => this.setBpm(e.target.value));
     document.getElementById("btn-tap-tempo").addEventListener("click", () => this.tapTempo());
 
-    document.getElementById("output-mode-seg").addEventListener("click", async (e) => {
+    document.getElementById("output-mode-seg").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-mode]");
-      if (!btn) return;
-      const mode = btn.dataset.mode;
-      const res = await this.api("/api/transport", { method: "POST", body: JSON.stringify({ output_mode: mode }) });
-      if (res) {
-        this.state.status = res.status;
-        if (mode === "midi") this.audio.silence();
-        this.syncTopbar();
-      }
+      if (btn) this.link.setOutput(btn.dataset.mode);
     });
 
     document.getElementById("select-drums").addEventListener("change", (e) => this.audio.setDrumMode(e.target.value));

@@ -23,7 +23,7 @@ Available in **two 100% file-compatible editions**:
 ### Option A — Static Web Edition (`web/`)
 No installation required. Open **https://dmtvision.github.io/smiley-303/** (published automatically from `web/` on every push to `main`), or host it yourself:
 - Host the `web/` directory on **GitHub Pages**, **Cloudflare Pages**, **Netlify**, or any HTTPS static server (see [`web/README.txt`](web/README.txt)).
-- Open in **Chrome, Edge, or Opera** over HTTPS (or `http://localhost`) for direct USB **WebMIDI SysEx** control of your TD-3 / TD-3-MO, or use the built-in **Web Simulator** in any modern browser.
+- Open in **Chrome, Edge, or Opera** over HTTPS (or `http://localhost`) for direct USB **WebMIDI SysEx** control of your TD-3 / TD-3-MO, or use the built-in **Web Simulator** in any modern browser. Allow MIDI when the browser asks: a TD-3 that is plugged in is then connected and read automatically, now or when you plug it in later.
 - Every backup and snapshot remains 100% private inside your browser (`IndexedDB`) with strict CSP `connect-src 'none'`.
 
 ### Option B — Windows Desktop Edition
@@ -52,7 +52,9 @@ Server options (`python -m acid303.server --help`):
 
 - Press **`?`** (or the **?** button in the top bar) for a one-page guide and the keyboard shortcuts.
 - **Hover any button, slider or menu** to see what it does.
-- **Nothing is written to the TD-3** unless you press a **PUSH / WRITE** button, click the **CLK** pill, or turn **AUTO-WRITE** on. Before a PUSH or WRITE, the app reads what the TD-3 holds in those slots and saves it in the Vault if it would be lost (AUTO-WRITE skips this).
+- **PLAY** sends the pattern to the TD-3 live, note by note: you hear it without writing anything (output `TD-3` or `BOTH`). **WRITE** stores it in the TD-3's memory, to play it there without the computer.
+- The bar above the patterns says, for the slot you are editing, whether it is **✓ WRITTEN**, **NOT WRITTEN** or **ONLY ON THE TD-3**, what the TD-3 holds there instead, and what PLAY will do. In the pattern rack, a green dot means written and a yellow one not written.
+- **Nothing is written to the TD-3** unless you press a **PUSH / WRITE** button, `HW 4B8`, click the **CLK** pill, change the machine settings, or turn **AUTO-WRITE** on. WRITE first shows the pattern it would replace and offers a free slot instead. What the TD-3 held is saved in the Vault before it is replaced, and every pattern written is read back to check it.
 
 ---
 
@@ -68,13 +70,13 @@ Server options (`python -m acid303.server --help`):
 - Interactive **Piano Roll** (click-and-drag to paint notes, right-click for Rest) + **16-Step Matrix** (Note `C1–C4`, 3-state `NOTE / TIE / REST`, `ACC`, `SLD`, and step `🔒 LOCK`).
 - **Variable Length (1–16 steps)** + **Triplet Mode**.
 - **Output Modes**:
-  - `SYNTH`: Built-in WebAudio TB-303 Acid Synth (Saw/Square, Sub Osc, cascaded resonant diode-ladder filter, 303 Accent Capacitor leaky integrator, 60 ms RC Slide glide, Overdrive).
-  - `MIDI`: Live hardware playback over USB MIDI with strict Slide overlap (Note-On ~10 ms before Note-Off), seamless Tie sustain, dynamic Accent velocity computed from hardware threshold (`0x11`), and stuck-note protection.
+  - `APP`: Built-in WebAudio TB-303 Acid Synth (Saw/Square, Sub Osc, cascaded resonant diode-ladder filter, 303 Accent Capacitor leaky integrator, 60 ms RC Slide glide, Overdrive).
+  - `TD-3`: Live hardware playback over USB MIDI with strict Slide overlap (Note-On ~10 ms before Note-Off), seamless Tie sustain, dynamic Accent velocity computed from hardware threshold (`0x11`), and stuck-note protection.
   - `BOTH`: Audition software + hardware simultaneously.
-  - `HW 4B8` (**Hardware Scratch-Slot Audition**): Auto-backs up, writes the active pattern to scratch slot `4B8`, and drives the TD-3's internal analog sequencer via MIDI Clock for 100% authentic internal hardware timing.
+  - `HW 4B8` (**Hardware Scratch-Slot Audition**): Auto-backs up, writes the active pattern to scratch slot `4B8`, and drives the TD-3's own sequencer via MIDI Clock. The TD-3 must be set to `4B8` by hand and its clock to USB: no MIDI message can select a pattern on the machine.
 - **Built-in 909 Drum Accompaniment** (`OFF | KICK | HOUSE | TECHNO | ELECTRO | BREAK`) right in the transport bar.
 - **Pattern Transforms & Performance**: Shift Left/Right, Independent Lane Rotation (Pitch / Gate / Accent / Slide), Polyrhythm Unroll (`5/4`), Reverse, Invert, Transpose, Quantize, Mutate 25%, Lane Randomize, A/B Compare, Undo/Redo, 4 Quick Scratchpad Stash slots (`S1–S4`), and **Live Pattern Chain** queue.
-- **Pattern Rack**: all 64 slots as thumbnails above the piano roll. Click to switch, `Shift` + click to queue in the live chain; the rack shows what is empty, playing, queued or not yet written to the TD-3.
+- **Pattern Rack**: all 64 slots as thumbnails above the piano roll. Click to switch, `Shift` + click to queue in the live chain; the rack shows what is empty, playing, queued, written or not written on the TD-3.
 - **Analog Patch Sheet**: per-pattern knob positions and notes, heard live on the WebAudio 303 synth.
 
 ### 3. Live Modulation (`LIVE MOD`)
@@ -86,7 +88,7 @@ Two LFOs in time with the tempo, for live playing. Every choice is a button, the
 |---|---|---|---|
 | Cutoff (CC 74) | yes | no | yes |
 | Pitch (pitch bend, within the bend range set in the TD-3) | yes | yes | yes |
-| Accent, note length, octave (`MIDI` / `BOTH` output) | yes | yes | yes |
+| Accent, note length, octave (`TD-3` / `BOTH` output) | yes | yes | yes |
 | Resonance, env mod, decay | no | no | yes |
 
 The TD-3 has no MIDI control for resonance, envelope or decay: turn those knobs by hand. Pitch bend has been tested with the simulator only, not yet on a real unit.
@@ -134,14 +136,15 @@ All SysEx transfers run over **USB MIDI** using header `F0 00 20 32 00 01 0A ...
 
 ## Known Limits
 
-- **Tie + Slide on the same step** cannot be stored distinctly in the TD-3 pattern format: after a write and read-back (or a `.syx` / `.seq` round trip) such a step comes back as **Note + Slide**.
+- **Versions up to 1.1.2 stored patterns in the wrong layout** when they contained rests or ties: such patterns, written to the TD-3 or exported as `.syx` / `.seq` with an older version, play wrong notes. Write or export them again. Patterns that an older version read from a TD-3 or from such files are wrong too: read them again. Patterns made in the app are not affected, nor are their copies in the Vault and in `.303bak` files.
+- **Slides on ties**: the TD-3 stores one slide per note. For a note held by ties, only a slide on its last step counts.
+- **The TD-3 cannot be told which pattern to play**: select it on the machine. Its START button only works alone when its clock is set to `INT`.
 - **Pattern names, genres and analog patch notes** live only in the app and in `.303bak` backups; the TD-3 itself does not store them (`.syx` / `.seq` files do not carry them either).
 - The **software 303 and 909** are approximations for auditioning ideas, not emulations of the hardware sound.
-- **USB MIDI access is exclusive on Windows**: close SynthTribe, your DAW or any browser tab using the TD-3 before connecting.
+- **USB MIDI access can be exclusive on Windows**: if the TD-3 does not connect, close SynthTribe, your DAW or any browser tab using it.
 - The **web edition** needs a browser with WebMIDI + SysEx (Chrome, Edge, Opera) for hardware access; other browsers can only use the simulator.
 - The desktop launcher (`SMILEY-303.bat`) is Windows-only. On macOS / Linux, run `python -m acid303.server` and open `http://127.0.0.1:3030`; this is untested.
-- **Without a MIDI input port** (output only), the app cannot read the TD-3, so a push cannot save what it overwrites.
-- The app checks that every message was sent, but does not read patterns back after writing them.
+- **Without a MIDI input port** (output only), the app cannot read the TD-3, so it cannot show what is written, check a write, or save what it overwrites.
 - Always keep a backup (`.303bak`) before large pushes to the hardware.
 
 ## Project Layout

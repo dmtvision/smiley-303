@@ -252,6 +252,7 @@ export class HardwareDrawer {
         }),
       });
       if (res) {
+        this.app.link.rememberChoice(simulate);
         this.app.state.status = res.status;
         this.app.state.ports = res.ports;
         this.app.syncTopbar();

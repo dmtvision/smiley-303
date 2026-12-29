@@ -20,6 +20,7 @@ import {
   decodeSyxPatterns,
   encodeNibbleBitmask,
   encodeSeqFile,
+  emptyPattern,
   encodeSyxPatterns,
   exportPatternToMidi,
   importPatternFromMidi,
@@ -30,6 +31,7 @@ import {
 import { LocalWebBackend } from "../web/js/local_backend.js";
 import { WebBackupVault, diffBanks } from "../web/js/web_vault.js";
 import { WebMidiEngine, buildStarterBank } from "../web/js/webmidi_engine.js";
+import { Td3Link } from "../web/js/td3_link.js";
 import { drumHits } from "../web/js/audio_engine.js";
 import { applyToStep, continuousMods, wave } from "../web/js/mod_core.js";
 import { HELP_TEXT, SHORTCUTS } from "../web/js/help_text.js";
@@ -283,6 +285,115 @@ backend.engine.connect = async (want) => ((reconnectedTo = want.out_port), { con
 backend.engine._onPortChange({ ...tdOut, id: "o2", state: "connected" });
 await new Promise((r) => setTimeout(r, 800));
 assert.equal(reconnectedTo, "TD-3-MO");
+
+// The TD-3 stores notes one after the other: ties and rests take no entry in the pitch list.
+{
+  const steps = [["rest"], ["note", 30, true], ["tie"], ["tie", 24, false, true], ["note", 41], ["rest"]].map(
+    ([gate, pitch = 24, accent = false, slide = false]) => ({ gate, pitch, accent, slide })
+  );
+  const packed = sanitizePattern({ length: 6, steps });
+  const data = [...buildPutPattern(packed)].slice(12, 122);
+  assert.deepEqual(Array.from({ length: 3 }, (_, i) => data[i * 2] * 16 + data[i * 2 + 1]), [30, 41, 24]);
+  assert.deepEqual([data[33], data[35], data[65], data[67]], [1, 0, 1, 0]); // accent and slide of the first note
+  const back = parsePatternSysEx(buildPutPattern(packed));
+  assert.deepEqual(back.steps.slice(0, 6).map((st) => st.gate), ["rest", "note", "tie", "tie", "note", "rest"]);
+  assert.equal(back.signature, packed.signature);
+}
+
+// A TD-3 on USB: what the screen says is what the machine holds, and PLAY reaches it.
+{
+  const memory = new Map();
+  const notes = [];
+  let refuse = false;
+  const input = { id: "i", name: "TD-3-MO", type: "input", state: "connected", onmidimessage: null };
+  const output = { id: "o", name: "TD-3-MO", type: "output", state: "connected" };
+  const head = [0xf0, 0, 0x20, 0x32, 0, 1, 0x0a];
+  output.send = (bytes) => {
+    if ((bytes[0] & 0xf0) === 0x90) notes.push(bytes[1]);
+    if (bytes[0] !== 0xf0) return;
+    const key = `${bytes[8]},${bytes[9]}`;
+    let reply = null;
+    if (bytes[7] === 0x06) reply = [...head, 0x07, 0x54, 0x44, 0x2d, 0x33, 0, 0xf7];
+    if (bytes[7] === 0x08) reply = [...head, 0x09, 0, 2, 0, 1, 0xf7];
+    if (bytes[7] === 0x75) reply = [...head, 0x76, 0, 0, 0x0c, 2, 2, 0, 1, 1, 1, 0x60, 0xf7];
+    if (bytes[7] === 0x77) reply = memory.get(key) || buildPutPattern(emptyPattern(bytes[8], bytes[9]));
+    if (bytes[7] === 0x78) {
+      if (!refuse) memory.set(key, bytes);
+      reply = [...head, 0x01, 0, refuse ? 1 : 0, 0xf7];
+    }
+    if (reply) queueMicrotask(() => input.onmidimessage({ data: Uint8Array.from(reply) }));
+  };
+  const access = { inputs: new Map([["i", input]]), outputs: new Map([["o", output]]) };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { requestMIDIAccess: async () => access } });
+
+  const web = new LocalWebBackend(() => {});
+  await web.init();
+  const api = async (path, opts = {}) => web.handle(path, opts);
+  const boot = await api("/api/bootstrap");
+  const toasts = [];
+  const app = {
+    state: { status: boot.status, ports: boot.ports, bank: boot.bank, activeSlot: "1A1", chain: [] },
+    api, audio: { silence() {} }, seqView: { updateSyncBar() {} }, hwDrawer: { open() {} },
+    getActivePattern: () => app.state.bank.patterns["1A1"], flushEdits: async () => {}, renderAll() {},
+    toast: (m) => toasts.push(m), syncTopbar: () => app.link.watch(), togglePlay: async () => {},
+  };
+  app.link = new Td3Link(app);
+  app.link.adopt(boot);
+  app.syncTopbar();
+  assert.match(app.link.cardHTML("1A1"), /NO TD-3/); // the simulator must not look like a machine
+
+  await app.link.autoConnect();
+  while (app.link.checking) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(app.state.status.simulated, false);
+  assert.equal(app.state.status.firmware, "2.0.1");
+  assert.equal(app.link.slotState("1A1"), "empty"); // nothing is on this machine yet
+  assert.match(app.link.cardHTML("1A1"), /NOT WRITTEN/);
+
+  assert.equal(await app.link.readyToPlay(), true);
+  await api("/api/transport", { method: "POST", body: JSON.stringify({ action: "play", output_mode: "midi" }) });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(notes.length > 0, "PLAY sends notes to the TD-3");
+  assert.equal(memory.size, 0, "PLAY writes nothing");
+  await api("/api/transport", { method: "POST", body: JSON.stringify({ action: "stop" }) });
+
+  await app.link.write("1A1");
+  assert.equal(app.link.slotState("1A1"), "written");
+  assert.equal(memory.size, 1);
+
+  // Someone else's pattern in 1A2: writing asks first, and CANCEL changes nothing.
+  memory.set("0,1", buildPutPattern(sanitizePattern({ ...testPat }, 0, 1)));
+  await app.link.check();
+  assert.equal(app.link.slotState("1A2"), "differs");
+  app.link._ask = async (title) => (toasts.push(title), null);
+  await app.link.write("1A2");
+  assert.match(toasts.at(-1), /REPLACE 1A2/);
+  assert.equal(app.link.slotState("1A2"), "differs");
+  app.link._ask = async () => "ok";
+  await app.link.write("1A2");
+  assert.equal(app.link.slotState("1A2"), "written");
+
+  // Empty in the app, a pattern on the TD-3: never shown as something of yours that is not written.
+  const free = Object.keys(app.state.bank.patterns).sort().find((sid) => app.link.slotState(sid) === "blank");
+  memory.set(`${Number(free[0]) - 1},${(free[1] === "B" ? 8 : 0) + Number(free[2]) - 1}`, buildPutPattern(sanitizePattern({ ...testPat }, Number(free[0]) - 1, (free[1] === "B" ? 8 : 0) + Number(free[2]) - 1)));
+  await app.link.check();
+  assert.equal(app.link.slotState(free), "only");
+  assert.equal(app.link.isUnsent(free), false);
+  assert.match(app.link.cardHTML(free), /ONLY ON THE TD-3.*LOAD IT IN THE APP/s);
+
+  refuse = true;
+  await assert.rejects(api("/api/hardware/push-slots", { method: "POST", body: JSON.stringify({ slot_ids: ["1A3"] }) }), /refused/);
+  assert.equal(app.link.slotState("1A3"), "empty");
+
+  // Without a TD-3, PLAY set to the TD-3 explains instead of staying silent.
+  access.outputs.clear();
+  access.inputs.clear();
+  await app.link.connect();
+  app.link._ask = async () => "app";
+  assert.equal(app.state.status.output_mode, "midi");
+  assert.equal(await app.link.readyToPlay(), true);
+  assert.equal(app.state.status.output_mode, "synth");
+  clearInterval(web.engine._modTimer);
+}
 
 // After a long freeze, playback goes on from now instead of firing every missed step at once.
 const late = new WebMidiEngine(() => {});

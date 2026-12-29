@@ -23,7 +23,6 @@ import {
 import {
   MAX_UPLOAD_BYTES,
   allSlotIds,
-  buildPutPattern,
   decodeSeqFile,
   decodeSyxPatterns,
   emptyPattern,
@@ -32,7 +31,6 @@ import {
   exportPatternToMidi,
   gpFromSlotId,
   importPatternFromMidi,
-  parsePatternSysEx,
   sanitizePattern,
   slotIdFromGP,
 } from "./sysex_codec.js";
@@ -47,9 +45,22 @@ export class LocalWebBackend {
     this.bank = null;
     this.activeSlot = "1A1";
     this.hwSignatures = {};
-    // slot -> signatures of what this app last wrote there. Such content came from the app, so
+    this.devicePatterns = {}; // slot -> what the TD-3 holds, as last read or written
+    // slot -> signature of what this app last wrote there. Such content came from the app, so
     // it needs no backup before the next push overwrites it.
     this.writtenSignatures = {};
+  }
+
+  /** Remember what the TD-3 holds in some slots. */
+  _remember(patterns) {
+    for (const p of patterns) {
+      this.devicePatterns[p.slot_id] = p;
+      this.hwSignatures[p.slot_id] = p.signature;
+    }
+  }
+
+  _deviceState() {
+    return { hw_signatures: { ...this.hwSignatures }, device_patterns: { ...this.devicePatterns } };
   }
 
   /** Make playback follow the bank after an edit (of one slot, or of any slot if omitted). */
@@ -74,7 +85,7 @@ export class LocalWebBackend {
     const atRisk = patterns
       .filter((p) => {
         const old = onDevice[p.slot_id];
-        return !old.empty && old.signature !== p.signature && !(this.writtenSignatures[p.slot_id] || []).includes(old.signature);
+        return !old.empty && old.signature !== p.signature && this.writtenSignatures[p.slot_id] !== old.signature;
       })
       .map((p) => p.slot_id);
     if (!atRisk.length) return null;
@@ -97,13 +108,8 @@ export class LocalWebBackend {
       if (err instanceof TransferError) written = err.written;
       throw err;
     } finally {
-      for (const p of patterns.slice(0, written)) {
-        this.hwSignatures[p.slot_id] = p.signature;
-        // The TD-3 format cannot hold every combination (tie + slide), so also remember the
-        // signature the pattern has once read back.
-        const stored = parsePatternSysEx(buildPutPattern(p));
-        this.writtenSignatures[p.slot_id] = [p.signature, stored ? stored.signature : p.signature];
-      }
+      this._remember(patterns.slice(0, written));
+      for (const p of patterns.slice(0, written)) this.writtenSignatures[p.slot_id] = p.signature;
     }
     return written;
   }
@@ -127,7 +133,7 @@ export class LocalWebBackend {
     }
     this.engine.simBank = sanitizeBank(this.bank);
     this.engine.livePattern = this.bank.patterns[this.activeSlot];
-    for (const sid of allSlotIds()) this.hwSignatures[sid] = this.bank.patterns[sid].signature;
+    this._remember(Object.values(this.engine.simBank.patterns)); // the simulator starts with the app's bank
   }
 
   async _diffVsLatest() {
@@ -169,7 +175,7 @@ export class LocalWebBackend {
         scales: listScales(),
         snapshots: await this.vault.listSnapshots(),
         diff_vs_latest: await this._diffVsLatest(),
-        hw_signatures: { ...this.hwSignatures },
+        ...this._deviceState(),
         monitor: this.engine.monitor.slice(-80),
       };
     }
@@ -180,12 +186,23 @@ export class LocalWebBackend {
 
     // --- Hardware Connection & Config ---
     if (path === "/api/hardware/connect" && method === "POST") {
+      this.hwSignatures = {}; // unknown until it is read (/api/hardware/check)
+      this.devicePatterns = {};
       const status = await this.engine.connect(body);
       this.bank.device_model = this.engine.deviceModel;
       this.bank.firmware = this.engine.firmware;
       this.bank.config = { ...this.engine.config };
       await this.vault.saveWorkingBank(this.bank);
       return { status, ports: await this.engine.scanPorts() };
+    }
+
+    // Read (only) what the TD-3 holds, so that the screen can tell what is written and what is not.
+    if (path === "/api/hardware/check" && method === "POST") {
+      const patterns = await this.engine.readDevice();
+      this.hwSignatures = {};
+      this.devicePatterns = {};
+      this._remember(Object.values(patterns));
+      return this._deviceState();
     }
 
     if (path === "/api/hardware/config" && method === "GET") {
@@ -215,10 +232,10 @@ export class LocalWebBackend {
       const pat = await this.engine.pullPattern(sid);
       this._keepLocalInfo(this.bank.patterns[sid], pat);
       this.bank.patterns[sid] = pat;
-      this.hwSignatures[sid] = pat.signature;
+      this._remember([pat]);
       await this.vault.saveWorkingBank(this.bank);
       this._syncEngine(sid);
-      return { pattern: pat, hw_signatures: { ...this.hwSignatures }, diff_vs_latest: await this._diffVsLatest() };
+      return { pattern: pat, ...this._deviceState(), diff_vs_latest: await this._diffVsLatest() };
     }
 
     if (path === "/api/hardware/pull-all" && method === "POST") {
@@ -234,7 +251,7 @@ export class LocalWebBackend {
       }
       for (const sid of allSlotIds()) this._keepLocalInfo(this.bank.patterns[sid], pulled.patterns[sid]);
       this.bank = pulled;
-      for (const sid of allSlotIds()) this.hwSignatures[sid] = pulled.patterns[sid].signature;
+      this._remember(Object.values(pulled.patterns));
       await this.vault.saveWorkingBank(this.bank);
       const snapshot = await this.vault.createSnapshot(this.bank, {
         label: `Hardware Dump (${this.bank.device_model})`,
@@ -244,7 +261,7 @@ export class LocalWebBackend {
       this._syncEngine();
       return {
         bank: this.bank,
-        hw_signatures: { ...this.hwSignatures },
+        ...this._deviceState(),
         snapshot,
         snapshots: await this.vault.listSnapshots(),
         diff_vs_latest: await this._diffVsLatest(),
@@ -267,7 +284,7 @@ export class LocalWebBackend {
       return {
         written,
         total: pats.length,
-        hw_signatures: { ...this.hwSignatures },
+        ...this._deviceState(),
         snapshot,
         device_snapshot,
         snapshots: await this.vault.listSnapshots(),
@@ -300,6 +317,7 @@ export class LocalWebBackend {
         ok: true,
         scratch_slot: scratchPat.slot_id,
         status: this.engine.getStatus(),
+        ...this._deviceState(),
         message: `Pushed ${slotId} to scratch slot ${scratchSlot}. Select ${scratchSlot} on your TD-3 and set Clock=USB.`,
       };
     }
@@ -374,8 +392,12 @@ export class LocalWebBackend {
       if (body.bpm !== undefined) this.engine.bpm = Math.max(40, Math.min(240, Number(body.bpm)));
       if (body.swing !== undefined) this.engine.swing = Math.max(0.5, Math.min(0.66, Number(body.swing)));
       if (body.output_mode) {
+        const wasScratch = this.engine.outputMode === "hw_scratch";
+        if (wasScratch && body.output_mode !== "hw_scratch") this.engine.stop();
         this.engine.outputMode = body.output_mode;
+        // The clock only drives the TD-3's own sequencer: back to live notes, switch it off again.
         if (body.output_mode === "hw_scratch") this.engine.sendMidiClock = true;
+        else if (wasScratch) this.engine.sendMidiClock = false;
       }
       if (body.send_midi_clock !== undefined) this.engine.sendMidiClock = Boolean(body.send_midi_clock);
       if (body.live_midi_offset !== undefined) this.engine.liveMidiOffset = Math.max(-24, Math.min(36, Math.trunc(body.live_midi_offset)));
@@ -514,7 +536,7 @@ export class LocalWebBackend {
         restored_count: restoredIds.length,
         pushed_to_hardware: pushed,
         push_error,
-        hw_signatures: { ...this.hwSignatures },
+        ...this._deviceState(),
         bank: this.bank,
         snapshots: await this.vault.listSnapshots(),
         diff_vs_latest: await this._diffVsLatest(),

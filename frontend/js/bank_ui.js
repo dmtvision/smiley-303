@@ -31,6 +31,7 @@ export class BankExplorerView {
 
     const matchesFilter = (pat) => {
       if (this.pillFilter === "nonempty" && pat.empty) return false;
+      if (this.pillFilter === "unsent" && !this.app.link.isUnsent(pat.slot_id)) return false;
       if (this.pillFilter === "modified" && statusMap[pat.slot_id] === "same") return false;
       if (this.pillFilter === "accented" && !pat.steps.slice(0, pat.length).some((s) => s.accent)) return false;
       if (this.pillFilter === "triplets" && !pat.triplet) return false;
@@ -58,6 +59,7 @@ export class BankExplorerView {
               ${[
                 ["all", "ALL"],
                 ["nonempty", `USED (${nonEmptyTotal})`],
+                ["unsent", `NOT ON TD-3 (${Object.keys(bank.patterns).filter((sid) => this.app.link.isUnsent(sid)).length})`],
                 ["modified", `MOD (${diff ? diff.total_changed : 0})`],
                 ["accented", "ACCENTED"],
                 ["triplets", "TRIPLETS"],
@@ -108,6 +110,7 @@ export class BankExplorerView {
                       <div class="slot-card-top">
                         <span class="slot-card-id">${sid}</span>
                         <span class="slot-card-meta">
+                          ${this.app.link.isUnsent(sid) ? `<span class="held-tag" title="The TD-3 does not hold this pattern in this slot">NOT WRITTEN</span>` : this.app.link.isWritten(sid) && !pat.empty ? `<span class="held-tag on" title="This pattern is on the TD-3">✓</span>` : ""}
                           ${mod ? `<span class="diff-dot" title="Changed since latest Vault snapshot"></span>` : ""}
                           <span>${pat.empty ? "EMPTY" : stepBadge}</span>
                         </span>

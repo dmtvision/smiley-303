@@ -159,3 +159,28 @@ def test_config_sysex_parse_and_setters():
 
     req = build_get_pattern(3, 15)
     assert req == [0x00, 0x20, 0x32, 0x00, 0x01, 0x0A, 0x77, 3, 15]
+
+
+def test_notes_are_stored_one_after_the_other_like_on_the_machine():
+    # The TD-3 takes the next list entry for each step that starts a note; ties and rests take none.
+    N, T, R = "note", "tie", "rest"
+    steps = [Step(gate=R), Step(pitch=30, gate=N, accent=True), Step(gate=T), Step(gate=T, slide=True), Step(pitch=41, gate=N), Step(gate=R)]
+    pat = Pattern(length=6, steps=steps + [Step(gate=R)] * 10)
+    data = build_put_pattern(pat)[11:]
+    pitches = [(data[i * 2] << 4) | data[i * 2 + 1] for i in range(16)]
+    assert pitches == [30, 41] + [24] * 14
+    assert data[32:64] == [0, 1] + [0] * 30  # accents
+    assert data[64:96] == [0, 1] + [0] * 30  # slides: the one at the end of the tied note
+    assert _decode_nibble_bitmask(data[102:106]) == [True, True, False, False] + [True] * 12  # 0 = tie
+    assert _decode_nibble_bitmask(data[106:110]) == [True, False, False, False, False] + [True] * 11  # 1 = rest
+
+    back = parse_pattern_sysex(build_put_pattern(pat))
+    assert [s.gate for s in back.steps[:6]] == [R, N, T, T, N, R]
+    assert [s.slide for s in back.steps[:6]] == [False, False, False, True, False, False]
+    assert back.hardware_signature() == pat.hardware_signature()
+
+
+def test_a_tie_with_no_note_to_hold_is_silent_when_read():
+    data = build_put_pattern(Pattern(length=4, steps=[Step(pitch=30, gate="note")] * 16))
+    data[11 + 102 + 1] = 0b1110  # step 1 becomes a tie, and nothing is playing yet
+    assert [s.gate for s in parse_pattern_sysex(data).steps[:4]] == ["rest", "note", "note", "note"]

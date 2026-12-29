@@ -8,6 +8,7 @@
 
 import { generatePattern, generateVariationArc } from "./acid_gen.js";
 import {
+  CMD_ACK,
   CMD_CONFIG_RESP,
   CMD_FIRMWARE_RESP,
   CMD_PRODUCT_NAME_RESP,
@@ -235,7 +236,11 @@ export class WebMidiEngine {
   /** The TD-3 was unplugged (show it at once) or plugged back in (reconnect by itself). */
   _onPortChange(port) {
     if (!port || port.type !== "output") return;
-    if (port.state === "disconnected" && this.outPort && port.id === this.outPort.id) {
+    if (port.state === "connected" && !this.outPort && !this._unplugged && /td-?3/i.test(port.name)) {
+      // Plugged in after the page was opened. The matching input port shows up separately.
+      clearTimeout(this._replugTimer);
+      this._replugTimer = setTimeout(() => this.onEvent({ type: "td3_found" }), 700);
+    } else if (port.state === "disconnected" && this.outPort && port.id === this.outPort.id) {
       this._unplugged = { in_port: this.inPortName || null, out_port: this.outPortName, device_model: this.deviceModel };
       this.cancelTransfer();
       this.stop();
@@ -511,12 +516,40 @@ export class WebMidiEngine {
       return;
     }
     this._flushNotes();
+    const ack = this.inPort ? this._waitSysEx((d) => d.length >= 11 && d[7] === CMD_ACK, 400) : null;
     if (!this._sendSysEx(buildPutPattern(clean, this.modelId), `Push ${clean.slot_id}`)) {
       throw new TransferError(
         `Could not write ${clean.slot_id}: the TD-3 is not reachable (unplugged or port closed). Check the USB cable, then reconnect from the device pill.`
       );
     }
-    await sleep(Math.max(30, this.sysexPacingMs));
+    const reply = await ack;
+    if (reply && reply[9] !== 0) throw new TransferError(`The TD-3 refused to write ${clean.slot_id}.`);
+    if (!reply) await sleep(Math.max(30, this.sysexPacingMs));
+    if (!this.inPort) return; // the TD-3 cannot be read: nothing to check with
+    // Read the slot back: "written" on the screen must mean that the TD-3 really holds it.
+    let stored;
+    try {
+      stored = await this.pullPattern(clean.slot_id);
+    } catch (err) {
+      throw new TransferError(`${clean.slot_id} was sent but could not be checked. ${err.message}`);
+    }
+    if (stored.signature !== clean.signature) {
+      throw new TransferError(`${clean.slot_id} was sent, but the TD-3 holds something else. Try again.`);
+    }
+  }
+
+  /** What the TD-3 holds in all 64 slots (read only, about 1/4 s). Stops playback. */
+  async readDevice() {
+    this.stop();
+    const patterns = {};
+    if (!this.simulated && !this.inPort) return patterns;
+    this.transferActive = true;
+    try {
+      for (const sid of allSlotIds()) patterns[sid] = await this.pullPattern(sid);
+      return patterns;
+    } finally {
+      this.transferActive = false;
+    }
   }
 
   async pullAll64() {

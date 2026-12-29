@@ -20,6 +20,7 @@ SHARED = [
     "js/mod_ui.js",
     "js/sequencer_ui.js",
     "js/sparkline.js",
+    "js/td3_link.js",
     "js/vault_ui.js",
 ]
 
