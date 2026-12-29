@@ -70,6 +70,7 @@ export class VaultView {
       this.app.audio.triggerStep(
         {
           step: stepIdx,
+          triplet: pat.triplet,
           pitch: st.pitch,
           gate: st.gate,
           accent: st.accent,

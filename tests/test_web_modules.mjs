@@ -30,6 +30,7 @@ import {
 import { LocalWebBackend } from "../web/js/local_backend.js";
 import { WebBackupVault, diffBanks } from "../web/js/web_vault.js";
 import { WebMidiEngine, buildStarterBank } from "../web/js/webmidi_engine.js";
+import { drumHits } from "../web/js/audio_engine.js";
 import { applyToStep, continuousMods, wave } from "../web/js/mod_core.js";
 import { HELP_TEXT, SHORTCUTS } from "../web/js/help_text.js";
 import { readFileSync, readdirSync } from "node:fs";
@@ -204,6 +205,23 @@ for (const [lfos, bars, pitch, accent, [wantPitch, wantAccent, wantGate]] of mod
   assert.deepEqual(sent.filter((b) => b[0] === 0xe0).at(-1), [0xe0, 0, 64]);
   assert.equal(sent.filter((b) => b[0] === 0xb0 && b[1] === 74).at(-1)[2], 80);
 }
+
+// 909 drums, one bar as text: K kick, C clap, o open hat, x closed hat. Triplets have 3 steps per beat.
+const bar = (mode, triplet) => Array.from({ length: triplet ? 12 : 16 }, (_, i) => {
+  const { kick, clap, hat } = drumHits(mode, i, triplet);
+  return (kick ? "K" : "") + (clap ? "C" : "") + (hat ? (hat.open ? "o" : "x") : "") || "-";
+}).join(" ");
+assert.equal(bar("kick", false), "K - - - K - - - K - - - K - - -");
+assert.equal(bar("house", false), "K x o x KC x o x K x o x KC x o x");
+assert.equal(bar("techno", false), "Kx x o x KCx x o x Kx x o x KCx x o x");
+assert.equal(bar("electro", false), "Kx - x - Cx - Kx x x - Kx - Cx - o x");
+assert.equal(bar("break", false), "Kx - x - Cx - Kx x x - Kx - Cx - Ko x");
+assert.equal(bar("kick", true), "K - - K - - K - - K - -");
+assert.equal(bar("house", true), "K x o KC x o K x o KC x o");
+assert.equal(bar("techno", true), "Kx x o KCx x o Kx x o KCx x o");
+assert.equal(bar("electro", true), "Kx - x Cx x Kx x - Kx Cx x o");
+assert.equal(bar("break", true), "Kx - x Cx x Kx x - Kx Cx x Ko");
+assert.equal(bar("off", true), "- - - - - - - - - - - -");
 
 // MIDI clock is always 24 pulses per beat, whatever the pattern: a triplet step lasts 8 of them.
 for (const [triplet, stepsPerBeat] of [[false, 4], [true, 3]]) {

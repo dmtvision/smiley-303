@@ -7,6 +7,38 @@
  *    5 classic electronic grooves so 303 syncopation is immediately audible in context.
  */
 
+/**
+ * 909 grooves over one bar: 16 steps (4 per beat), or 12 steps (3 per beat) for triplet patterns,
+ * where the off-beat falls on the last triplet of the beat, as in a shuffle.
+ */
+const KICKS = {
+  straight: { kick: [0, 4, 8, 12], house: [0, 4, 8, 12], techno: [0, 4, 8, 12], electro: [0, 6, 10], break: [0, 6, 10, 14] },
+  triplet: { kick: [0, 3, 6, 9], house: [0, 3, 6, 9], techno: [0, 3, 6, 9], electro: [0, 5, 8], break: [0, 5, 8, 11] },
+};
+
+/** What the 909 plays on a step: { kick, clap, hat: null | { open, level } }. */
+export function drumHits(mode, stepIdx, triplet = false) {
+  const perBeat = triplet ? 3 : 4;
+  const s = stepIdx % (4 * perBeat);
+  const inBeat = s % perBeat;
+  const offBeat = inBeat === 2;
+  const kick = ((triplet ? KICKS.triplet : KICKS.straight)[mode] || []).includes(s);
+  const clap = ["house", "techno", "electro", "break"].includes(mode) && (s === perBeat || s === 3 * perBeat);
+
+  let hat = null;
+  if (mode === "house") {
+    if (offBeat) hat = { open: true, level: 0.7 };
+    else if (inBeat !== 0) hat = { open: false, level: 0.7 };
+  } else if (mode === "techno") {
+    hat = offBeat ? { open: true, level: 0.7 } : { open: false, level: inBeat === 0 ? 0.25 : 0.55 };
+  } else if (mode === "electro" || mode === "break") {
+    const beat = Math.floor(s / perBeat);
+    if (inBeat === 0 || offBeat) hat = { open: offBeat && beat === 3, level: 0.7 };
+    else if (inBeat === perBeat - (triplet ? 2 : 1) && beat % 2 === 1) hat = { open: false, level: 0.6 };
+  }
+  return { kick, clap, hat };
+}
+
 export class AcidAudioEngine {
   constructor() {
     this.ctx = null;
@@ -240,7 +272,7 @@ export class AcidAudioEngine {
 
     // 1. Trigger 909 Drum Accompaniment on step index if playing
     if (typeof ev.step === "number" && this.drumMode !== "off") {
-      this._trigger909(ev.step, t);
+      this._trigger909(ev.step, Boolean(ev.triplet), t);
     }
 
     if (!synthEnabled) return;
@@ -326,40 +358,11 @@ export class AcidAudioEngine {
 
   // ---------------- Synthesized TR-909 Accompaniment ----------------
 
-  _trigger909(stepIdx, t) {
-    const s = stepIdx % 16;
-    const m = this.drumMode;
-
-    // 1. Kick
-    const kickMap = {
-      kick: [0, 4, 8, 12],
-      house: [0, 4, 8, 12],
-      techno: [0, 4, 8, 12],
-      electro: [0, 6, 10],
-      break: [0, 6, 10, 14],
-    };
-    if ((kickMap[m] || []).includes(s)) this._play909Kick(t);
-
-    // 2. Clap / Snare
-    const clapMap = {
-      house: [4, 12],
-      techno: [4, 12],
-      electro: [4, 12],
-      break: [4, 12],
-    };
-    if ((clapMap[m] || []).includes(s)) this._play909Clap(t);
-
-    // 3. Closed / Open Hats
-    if (m === "house") {
-      if (s % 4 === 2) this._play909Hat(t, true);
-      else if (s % 2 === 1) this._play909Hat(t, false);
-    } else if (m === "techno") {
-      if (s % 4 === 2) this._play909Hat(t, true);
-      else this._play909Hat(t, false, s % 4 === 0 ? 0.25 : 0.55);
-    } else if (m === "electro" || m === "break") {
-      if (s % 2 === 0) this._play909Hat(t, s === 14);
-      else if (s === 7 || s === 15) this._play909Hat(t, false, 0.6);
-    }
+  _trigger909(stepIdx, triplet, t) {
+    const { kick, clap, hat } = drumHits(this.drumMode, stepIdx, triplet);
+    if (kick) this._play909Kick(t);
+    if (clap) this._play909Clap(t);
+    if (hat) this._play909Hat(t, hat.open, hat.level);
   }
 
   _play909Kick(t) {

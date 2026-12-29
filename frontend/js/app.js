@@ -128,7 +128,7 @@ class Smiley303App {
       this.seqView.setPlayingStep(msg.step);
 
       // Subtle Acid Smiley logo beat pulse on downbeats (0, 4, 8, 12)
-      if (msg.step % 4 === 0) {
+      if (msg.step % (msg.triplet ? 3 : 4) === 0) {
         const svg = document.querySelector(".smiley-svg");
         if (svg) {
           svg.classList.add("beat-pulse");

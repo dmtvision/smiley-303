@@ -105,7 +105,7 @@ class Smiley303WebApp {
       this.audio.triggerStep(msg, playSynth);
       this.seqView.setPlayingStep(msg.step);
 
-      if (msg.step % 4 === 0) {
+      if (msg.step % (msg.triplet ? 3 : 4) === 0) {
         const svg = document.querySelector(".smiley-svg");
         if (svg) {
           svg.classList.add("beat-pulse");

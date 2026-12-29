@@ -726,7 +726,7 @@ export class SequencerView {
     for (let i = 0; i < 16; i++) {
       const st = pat.steps[i];
       const inactive = i >= len ? "inactive-len" : "";
-      const beat = i % 4 === 0 ? "beat-start" : "";
+      const beat = i % (pat.triplet ? 3 : 4) === 0 ? "beat-start" : "";
       const playing = i === this.playingStep ? "playing-step" : "";
       const noteText = st.gate === "rest" ? "—" : st.gate === "tie" ? "TIE" : pitchToName(st.pitch);
       const gateText = st.gate === "note" ? "NOTE" : st.gate === "tie" ? "TIE" : "REST";
@@ -951,8 +951,9 @@ export class SequencerView {
         ctx.fillStyle = "rgba(255, 230, 0, 0.14)";
         ctx.fillRect(x, 0, colW, H);
       }
-      ctx.strokeStyle = i % 4 === 0 ? "#2e2e38" : "#1c1c22";
-      ctx.lineWidth = i % 4 === 0 ? 1.2 : 0.8;
+      const onBeat = i % (pat.triplet ? 3 : 4) === 0;
+      ctx.strokeStyle = onBeat ? "#2e2e38" : "#1c1c22";
+      ctx.lineWidth = onBeat ? 1.2 : 0.8;
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, H);

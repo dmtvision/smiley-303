@@ -57,7 +57,8 @@ export function renderPatternSparklineSVG(pattern, width = 120, height = 30) {
 
   let parts = [];
   // Subtle beat markers
-  for (let b = 4; b < len; b += 4) {
+  const perBeat = pattern.triplet ? 3 : 4;
+  for (let b = perBeat; b < len; b += perBeat) {
     const bx = (b * colW).toFixed(1);
     parts.push(`<line x1="${bx}" y1="1" x2="${bx}" y2="${height - 1}" stroke="#1f1f25" stroke-width="0.8"/>`);
   }
